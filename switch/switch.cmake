@@ -111,6 +111,26 @@ if(TMNT_DEKO3D_LIB STREQUAL "deko3dd")
     target_compile_definitions(tmnt PRIVATE TMNT_DEKO3D_DEBUG_LIB=1)
 endif()
 target_link_libraries(tmnt PRIVATE "${NVK_SDK}/lib/libvulkan.a" ${TMNT_DEKO3D_LIB} lz4 zstd expat z nx m stdc++)
+# TMNT_SWITCH_LTO (switch/build.sh: TMNT_LTO=ON): GCC link-time optimisation, from hcu-switch's HCU_SWITCH_LTO. The
+# game code, the app, the GPU plugin and the SDK runtime become one program at the link. The guest code gets
+# -ffp-contract=off (a guest fmul + fadd rounds twice, as on the Xenon) and -fno-strict-aliasing (guest memory is read
+# through casts), repeated at the link. XXH_FORCE_MEMORY_ACCESS=0: xxHash's default access breaks when inlined.
+# Out of LTO: the files with --wrap definitions and the one with top-level asm. The TMNT_r module object (ld -r) stays
+# plain. The SDK writes its archives into its own tree, shared by every build folder: LTO archives go to this folder.
+option(TMNT_SWITCH_LTO "Link-time optimisation of the game code, the app and the SDK (Switch)" OFF)
+if(TMNT_SWITCH_LTO)
+    foreach(_t tmnt tmnt_recomp rexruntime rexgpu-xenos rexaudio rexcore rexfilesystem rexinput rexui libavcodec libavutil)
+        if(TARGET ${_t})
+            target_compile_options(${_t} PRIVATE "$<$<COMPILE_LANGUAGE:C,CXX>:-flto;-fno-fat-lto-objects;-ffp-contract=off;-fno-strict-aliasing>")
+            target_compile_definitions(${_t} PRIVATE XXH_FORCE_MEMORY_ACCESS=0)
+            set_target_properties(${_t} PROPERTIES ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lto-lib")
+        endif()
+    endforeach()
+    target_link_options(tmnt PRIVATE -flto=8 -flto-partition=balanced -ffp-contract=off -fno-strict-aliasing)
+    set_property(SOURCE ${TMNT_SWITCH_HOST}/switch_nx.cpp ${TMNT_SWITCH_HOST}/switch_compat.c APPEND PROPERTY COMPILE_OPTIONS -fno-lto)
+    set_property(SOURCE ${TMNT_SWITCH_HOST}/fiber_nx.cpp TARGET_DIRECTORY rexcore APPEND PROPERTY COMPILE_OPTIONS -fno-lto)
+    message(STATUS "tmnt: LTO")
+endif()
 # nx_create_nro ignores NAME/AUTHOR/VERSION: the NACP is generated here and handed to it.
 nx_generate_nacp(tmnt.nacp NAME "TMNT Re-Shelled" AUTHOR "tmnt-recomp" VERSION "${TMNT_VERSION}")
 # The hbmenu icon: the logo and title thumbnail from the player's own game files (tools/game_icon.py, switch/build.sh).

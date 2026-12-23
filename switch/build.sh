@@ -16,7 +16,11 @@ NVK_SDK=${NVK_SDK:-/root/cbfd/nvk-sdk-real}
 GIT_DIR=${TMNT_GIT_DIR:-$(cd "$(dirname "$0")/.." && pwd)}
 export DEVKITPRO=${DEVKITPRO:-/opt/devkitpro}
 export PATH=$DEVKITPRO/tools/bin:$DEVKITPRO/devkitA64/bin:$PATH
-BUILD=$SRC/out/build/switch
+# TMNT_LTO=ON: link-time optimisation (switch/switch.cmake TMNT_SWITCH_LTO), in its own build folder; the log's name
+# ends in "-lto". The last four builds keep their ELF in $ROOT/elf (addr2line for the PC sampler and crash reports).
+LTO=${TMNT_LTO:-OFF}; LTO=${LTO^^}
+FLAVOUR=$([ "$LTO" = ON ] && echo "-lto" || true)
+BUILD=${TMNT_BUILD_DIR:-$SRC/out/build/switch$FLAVOUR}
 MANIFEST=tmnt_turtles_in_time_reshelled_manifest.toml
 
 [ -f "$NVK_SDK/lib/libvulkan.a" ] || { echo "no NVK: $NVK_SDK/lib/libvulkan.a (cbfd-switch switch/build-nvk.sh)"; exit 1; }
@@ -59,7 +63,7 @@ DIRTY=$(git -c safe.directory="*" -c core.autocrlf=true -C "$GIT_DIR" status --p
 VERSION="0.$COUNT.$SHA$DIRTY"
 STAMP=$(date -u +%Y-%m-%dT%H:%MZ)
 # The build id names the log (tmnt_log_<id>.txt): two builds of one commit do not write over each other's log.
-BUILD_ID="$VERSION-${STAMP//[-:]/}"
+BUILD_ID="$VERSION-${STAMP//[-:]/}$FLAVOUR"
 mkdir -p "$BUILD"
 printf '#define TMNT_VERSION "%s"\n#define TMNT_BUILD_UTC "%s"\n#define TMNT_BUILD_ID "%s"\n' "$VERSION" "$STAMP" "$BUILD_ID" > "$BUILD/tmnt_version.h.new"
 if ! cmp -s "$BUILD/tmnt_version.h.new" "$BUILD/tmnt_version.h" 2>/dev/null; then
@@ -125,7 +129,7 @@ cmake -S "$SRC" -B "$BUILD" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" \
     -DCMAKE_BUILD_TYPE=Release \
     -DREXSDK_DIR="$SDK" -DNVK_SDK="$NVK_SDK" -DTMNT_VERSION="$VERSION" -DTMNT_ICON="$ICON" \
-    -DTMNT_DEKO3D_LIB="${TMNT_DEKO3D_LIB:-deko3d}" \
+    -DTMNT_DEKO3D_LIB="${TMNT_DEKO3D_LIB:-deko3d}" -DTMNT_SWITCH_LTO="$LTO" \
     -DREXGLUE_ENABLE_TRACY=OFF -DREXGLUE_ENABLE_PERF_COUNTERS=ON > "$BUILD/configure.log" 2>&1 \
     || { tail -20 "$BUILD/configure.log"; exit 1; }
 # A failed build must not leave the previous NRO behind for deploy.sh.
@@ -135,6 +139,9 @@ ls -la "$BUILD"/tmnt.nro "$BUILD"/tmnt.elf 2>/dev/null || true
 sha1sum "$BUILD"/tmnt.nro 2>/dev/null || true
 # What hbmenu will show; the NACP version must be this build's.
 python3 "$SRC/tools/nro_nacp.py" "$BUILD/tmnt.nro" "$VERSION"
+mkdir -p "$ROOT/elf"
+cp "$BUILD/tmnt.elf" "$ROOT/elf/tmnt-$BUILD_ID.elf"
+ls -t "$ROOT"/elf/tmnt-*-*.elf | tail -n +5 | xargs -r rm  # 700 MB each; a release's ELF has no stamp in its name and stays
 
 # Staging next to the NRO in $BUILD/stage/: the card folder sdmc:/switch/tmnt/shaders/ is only the fallback of an
 # NRO without shaders; the copy keeps that folder current.
