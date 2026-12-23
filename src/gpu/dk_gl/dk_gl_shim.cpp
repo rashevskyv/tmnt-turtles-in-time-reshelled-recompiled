@@ -19,6 +19,8 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -26,6 +28,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <thread>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -794,7 +797,56 @@ DkGpuAddr dkMemBlockGetGpuAddr(DkMemBlock b) { return uint64_t(b->index + 1) << 
 uint32_t dkMemBlockGetSize(DkMemBlock b) { return uint32_t(b->bytes.size()); }
 DkResult dkMemBlockFlushCpuCache(DkMemBlock, uint32_t, uint32_t) { return DkResult_Success; }
 
-DkResult dkFenceWait(DkFence*, int64_t) { return DkResult_Success; }
+// TMNT_DK_GPU_MS=27,31,33: a test of the frame pacing, without pictures. Nothing is drawn; the first submit of a frame
+// costs that many GPU ms (+-10 %), the later ones 0.7, each value for 10 s. An acquired image is free at the flip that
+// replaces it, and the GPU waits for that before the next submit. The display flips at 60 Hz, one image a vblank.
+struct PaceSim {
+  std::vector<double> ms;
+  double t0 = 0, gpu = 0, wait = 0, flip = 0, released[8] = {};
+  int shown = -1, submits = 0, flips = 0, late = 0, step = -1;
+  uint32_t rnd = 7;
+  static double Now() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+  PaceSim() {
+    for (const char* e = std::getenv("TMNT_DK_GPU_MS"); e && *e;) {
+      char* end;
+      ms.push_back(std::strtod(e, &end));
+      e = *end == ',' ? end + 1 : "";
+    }
+    t0 = Now();
+  }
+  bool On() const { return !ms.empty(); }
+  void Submit() {
+    const int s = int((Now() - t0) / 10000);
+    if (s != step) {
+      if (step >= 0) Log("pacing: GPU %.0f ms: %.1f frames a second on the screen, %d of them over 34 ms", ms[size_t(step) % ms.size()], flips / 10.0, late);
+      step = s;
+      flips = late = 0;
+    }
+    rnd = uint32_t(uint64_t(rnd) * 48271 % 2147483647);
+    const double cost = submits++ ? 0.7 : ms[size_t(step) % ms.size()] * (0.9 + 0.2 * rnd / 2147483647.0);
+    gpu = std::max({Now(), gpu, wait}) + cost;
+  }
+  void Present(int slot) {
+    constexpr double kVblank = 1000.0 / 60.0;
+    const double f = std::max(std::ceil(gpu / kVblank) * kVblank, flip + kVblank);
+    flips++;
+    late += f - flip > 34;
+    if (shown >= 0) released[shown] = f;
+    shown = slot;
+    flip = f;
+    wait = submits = 0;
+  }
+} P;
+
+DkResult dkFenceWait(DkFence* f, int64_t timeout_ns) {
+  if (!P.On()) return DkResult_Success;
+  double done;
+  std::memcpy(&done, f, sizeof(done));
+  const double left = done - PaceSim::Now(), limit = timeout_ns < 0 ? left : timeout_ns / 1e6;
+  if (left <= 0) return DkResult_Success;
+  std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(std::min(left, limit)));
+  return left <= limit ? DkResult_Success : DkResult_Timeout;
+}
 
 DkCmdBuf dkCmdBufCreate(DkCmdBufMaker const*) { return new dk::detail::CmdBuf(); }
 void dkCmdBufDestroy(DkCmdBuf c) { delete c; }
@@ -988,13 +1040,24 @@ void dkCmdBufCopyImageToBuffer(DkCmdBuf c, DkImageView const* src, DkImageRect c
 
 DkQueue dkQueueCreate(DkQueueMaker const*) { return new dk::detail::Queue(); }
 void dkQueueDestroy(DkQueue q) { delete q; }
-void dkQueueSignalFence(DkQueue, DkFence*, bool) {}
+void dkQueueSignalFence(DkQueue, DkFence* f, bool) { std::memcpy(static_cast<void*>(f), &P.gpu, sizeof(P.gpu)); }
 void dkQueueFlush(DkQueue) {}
+bool dkQueueIsInErrorState(DkQueue) { return false; }
+// {payload, time}, as the GPU writes it: the backend takes a frame without its end time for a GPU fault and skips its draws.
+void dkCmdBufReportCounter(DkCmdBuf c, DkCounter, DkGpuAddr addr) {
+  auto write = [=] {
+    const uint64_t report[2] = {0, uint64_t(std::chrono::steady_clock::now().time_since_epoch().count())};
+    std::memcpy(HostPtr(addr), report, sizeof(report));
+  };
+  if (P.On()) write(); else c->ops.push_back(write);
+}
+void dkCmdBufSetStencil(DkCmdBuf, DkFace, uint8_t, uint8_t, uint8_t) {}  // no stencil test on it either (the draw turns it off)
 void dkQueueWaitIdle(DkQueue) { glFinish(); }
 void dkQueueSubmitCommands(DkQueue, DkCmdList list) {
   auto* l = reinterpret_cast<CmdListData*>(list);
   // Each submit starts from a clean slate of the cached bindings that a new list always sets itself.
-  for (auto& op : l->ops) op();
+  if (P.On()) P.Submit();
+  else for (auto& op : l->ops) op();
   delete l;
 }
 
@@ -1007,10 +1070,12 @@ void dkSwapchainDestroy(DkSwapchain s) { delete s; }
 int dkQueueAcquireImage(DkQueue, DkSwapchain s) {
   int slot = int(s->next);
   s->next = (s->next + 1) % uint32_t(s->images.size());
+  P.wait = P.released[slot];
   return slot;
 }
 void dkQueuePresentImage(DkQueue, DkSwapchain s, int slot) {
   G.presents++;
+  if (P.On()) P.Present(slot);
   if (!G.dump_dir.empty() && G.dump_every && (G.presents % G.dump_every == 0 || G.presents == 1)) {
     char path[512];
     std::snprintf(path, sizeof(path), "%s/swap-%06u.ppm", G.dump_dir.c_str(), G.presents);
