@@ -17,6 +17,23 @@ Rumble works. **L3 + R3** opens the settings menu: frame rate, rumble, volume, f
 skip intro and the language (en, fr, de, it, es, pt-BR; the last two after a restart).
 The game hooks of the PC build are in, except online play: the FIRE menu has no Xbox Live entries.
 
+### Frame rate and speed
+
+The game counts its frames for its time (console 0.50): full speed needs 60 guest frames a second, shown or not.
+Both modes of the menu keep them. **30** draws one frame per 33.3 ms. **60** draws each frame the GPU has a free slot for.
+The counter shows the shown fps, the game speed in percent (guest frames against 60 a second), and the CPU and GPU times.
+
+- Speed 100 % and low fps: the GPU is the limit. Speed under 100 %: the CPU is.
+- The log has the same as `[speed]` (per 300 level frames) and `[nx] dk time/s` lines.
+
+Empty files in `/switch/tmnt/` for a measurement run (delete them afterwards, the first two slow the game):
+
+| File | Effect |
+| --- | --- |
+| `dk_trail` | `dk_gpu_times_<n>.txt`: the GPU time of each step of the first level frames |
+| `prof` | PC sampler and wait profile in the log; resolve it with the ELF of the same build (`$TMNT_ROOT/elf`) |
+| `dk_no_color_comp` | colour targets without hardware compression, for an A/B |
+
 ### GPU fault capture
 
 Create an empty `/switch/tmnt/dk_gpu_checkpoints` file on the SD card and restart the game.
@@ -38,6 +55,7 @@ The build runs in WSL or Linux with devkitPro (devkitA64, libnx, deko3d, uam) an
 3. `switch/build.sh` copies the checkout to `$TMNT_ROOT/src`, applies `switch/sdk-edits.py` and
    `switch/sdk-edits-tmnt.py` to the SDK, runs codegen and builds `tmnt.nro` plus `stage/` (the NRO, the
    shaders as DKSH). The hbmenu icon is made from your `banner.png` and `title_icon.png` (kept outside git).
+   `TMNT_LTO=ON switch/build.sh` builds with link-time optimisation into `out/build/switch-lto` (opt-in, not timed yet).
 4. `switch/deploy.sh push` copies the stage to the console over FTP; every file is read back and checked by SHA-1.
 
 ## How it is put together

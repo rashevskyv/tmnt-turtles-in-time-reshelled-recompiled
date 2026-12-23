@@ -113,9 +113,12 @@ namespace rex::graphics::deko {
 
 namespace {
 
-constexpr uint32_t kFrames = 2;
+// Frame slots and swapchain images: three of each (hcu-switch 27810ab, 350edf4). With two images a scene waited for the
+// vblank that released its image; with two slots one GPU frame over 33 ms cost a shown frame of the "30" mode.
+constexpr uint32_t kFrames = 3;
 constexpr uint32_t kFrameDataBytes = 24u << 20;  // vertex, index and uniform data of one frame
 constexpr uint32_t kFrameCmdBytes = 4u << 20;
+constexpr uint32_t kTimestampBytes = 4 * 16;  // BeginFrame
 // Less than this left in the frame data ring at a draw: the frame is flushed and the ring starts again (FlushFrameData).
 constexpr uint32_t kFlushReserveBytes = 4u << 20;
 // Copies of guest vertex and index data that stay current across frames (FindCopy).
@@ -123,10 +126,10 @@ constexpr uint32_t kFlushReserveBytes = 4u << 20;
 // geometry ever exceeds it (the "stream cache ... resets" count of the dk memory line).
 constexpr uint32_t kStreamCacheBytes = 64u << 20;
 constexpr uint32_t kInCache = UINT32_MAX;  // GuestCopy::frame
-// One frame's texture uploads. The first stage's backdrop layers are 4320x2432 RGBA8 textures (41 MB each): a
-// texture larger than this is not uploaded at all ("staging ring full") and its draws sample nothing. 96 MB holds
-// both layers in the stage's first frame (72 MB held one; the second came a frame later, tiles missing meanwhile).
-constexpr uint32_t kStagingBytes = 96u << 20;
+// One frame's texture uploads. A texture that does not fit is not uploaded ("staging ring full") and its draws sample
+// nothing. TMNT's console logs (0.102-0.110, first level included) peak at 3.9 MB; it was Castlevania's 96 MB with two
+// slots, so three slots of 48 MB cost less memory than before.
+constexpr uint32_t kStagingBytes = 48u << 20;
 // ponytail: a bump pool, nothing is freed (the title 132 MB, the menu 185 MB): a free list with
 // eviction of textures not bound for a while is the upgrade when a stage fills it.
 constexpr uint32_t kImagePoolBytes = 448u << 20;
@@ -574,6 +577,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
     present_target_ = access((debug_dir + "dk_present_rt").c_str(), F_OK) == 0;
     no_variants_ = access((debug_dir + "dk_no_variants").c_str(), F_OK) == 0;
     if (no_variants_) Log("dk_no_variants: every draw binds the full pixel shader");
+    color_comp_ = access((debug_dir + "dk_no_color_comp").c_str(), F_OK) != 0;
+    Log("colour targets: hardware compression %s (file dk_no_color_comp)", color_comp_ ? "on" : "off");
     no_stencil_ = access((debug_dir + "dk_no_stencil").c_str(), F_OK) == 0;
     if (no_stencil_) Log("dk_no_stencil: stencil off, stencil-only draws skipped, clears write stencil 0 (the backend before the stencil)");
     dump_images_ = access((debug_dir + "dk_dump").c_str(), F_OK) == 0;  // readback dumps stall the GPU: debug only
@@ -759,6 +764,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
   }
   bool IssueDrawImpl(xenos::PrimitiveType prim_type, uint32_t index_count, IndexBufferInfo* index_buffer_info,
                      bool major_mode_explicit) {
+    DecideFrame();
     if (Skipping()) return true;
     // Phase timers (the dk time/s line): sync, setup, textures, targets+state, vertices, uniforms, draw.
     double phase_t = NowMs();
@@ -1404,19 +1410,52 @@ class Deko3dCommandProcessor : public CommandProcessor {
   }
 
   bool IssueCopy() override {
+    DecideFrame();
     if (Skipping()) return true;
     SyncDirtyPages();
     return Resolve();
   }
 
-  void IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width, uint32_t frontbuffer_height) override {
-    if (skip_odd_) {
-      // "30": no present waits for a vblank in a skipped frame, so every swap is held to 60 a second here
-      // (console 0.53: the menus ran at 120 swaps a second; 0.56's swap interval 2 lost frames to the vblank pairs).
-      const auto now = std::chrono::steady_clock::now();
-      if (now < next_swap_) std::this_thread::sleep_until(next_swap_);
-      next_swap_ = std::max(now, next_swap_) + std::chrono::microseconds(16667);
+  // The game speed: guest swaps against 60 a second. An interval counts only between two level swaps (150+ draws; a
+  // skipped swap takes the last drawn frame's count), so a menu or a load never enters a window of 300 swaps.
+  void CountSpeed() {
+    const double now = NowMs();
+    const uint32_t draws = Skipping() ? last_drawn_draws_ : frame_draws_;
+    if (!Skipping()) last_drawn_draws_ = frame_draws_;
+    const bool level = draws >= 150;
+    if (level && speed_prev_level_) {
+      speed_ms_ += now - speed_last_ms_;
+      speed_swaps_++;
+      speed_long_ += now - speed_last_ms_ > 25.0;
     }
+    speed_prev_level_ = level;
+    speed_last_ms_ = now;
+    if (speed_swaps_ < 300) return;
+    const double pct = speed_swaps_ * 100000.0 / 60.0 / speed_ms_;
+    if (speed_worst_ == 0 || pct < speed_worst_) speed_worst_ = pct;
+    std::printf("[speed] swap #%u, mode %s: %u level swaps in %.2f s = %.1f %% speed, %u long swaps (> 25 ms), %u frames skipped for a busy GPU; "
+                "worst window %.1f %%\n", swaps_, skip_odd_ ? "30" : "60", speed_swaps_, speed_ms_ / 1000.0, pct, speed_long_,
+                busy_skips_ - speed_busy_, speed_worst_);
+    speed_ms_ = 0;
+    speed_swaps_ = speed_long_ = 0;
+    speed_busy_ = busy_skips_;
+  }
+
+  void IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width, uint32_t frontbuffer_height) override {
+    DecideFrame();
+    CountSpeed();
+    // No present waits for a vblank in a skipped frame, so every swap is held to 60 a second here (console 0.53: the
+    // menus ran at 120 swaps a second; 0.56's swap interval 2 lost frames to the vblank pairs). A late swap keeps up to
+    // two frames of debt, which the next short frames pay back: without it every guest frame over 16.7 ms slowed the
+    // game for good, even with short frames around it.
+    const auto swap_at = std::chrono::steady_clock::now();
+    if (swap_at < next_swap_) std::this_thread::sleep_until(next_swap_);
+    next_swap_ = std::max(swap_at - std::chrono::milliseconds(33), next_swap_) + std::chrono::microseconds(16667);
+    // Due30's prediction: the average of the last two guest intervals (one interval's jitter drew two frames in a row).
+    const double swap_now = NowMs();
+    swap_dt_ms_ = swap_prev_ms_ ? (swap_now - swap_prev_ms_) / 2 : 0;
+    swap_prev_ms_ = swap_ms_;
+    swap_ms_ = swap_now;
     if (Skipping()) {
       swaps_++;  // nothing was recorded: the frame is just counted
       if (swaps_ % 60 == 0) {
@@ -1482,10 +1521,20 @@ class Deko3dCommandProcessor : public CommandProcessor {
         if (!submitted.fenced) continue;
         DkResult result = dkFenceWait(&submitted.fence, 0);
         const uint64_t* ts = submitted.ts_off != UINT32_MAX ? reinterpret_cast<const uint64_t*>(submitted.data.cpu + submitted.ts_off) : nullptr;
-        if (result == DkResult_Success && ts && !ts[2] && !ts[3]) ReportCheckpoints(submitted);
+        if (result == DkResult_Success && ts && !ts[6] && !ts[7]) ReportCheckpoints(submitted);
       }
     }
     if (swaps_ < 5) Log("swap #%u: acquiring a swapchain image", swaps_ + 1);
+    // Early submit (hcu-switch 350edf4): the scene is its own list, on the GPU before the acquire. dkQueueAcquireImage
+    // queues a GPU wait for the image's release (a vblank) before every later submit: in the old order the whole scene
+    // waited behind it, so a 27 ms scene took 33 ms (console 0.110: 30 shown, the GPU 80 % busy). Now only the present
+    // pass (list two; same command buffer and fence, so the frame's data stays alive) waits.
+    dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
+    if (f.ts_off != UINT32_MAX) dkCmdBufReportCounter(cmd, DkCounter_Timestamp, f.data.gpu + f.ts_off + 16);
+    if (dkQueueIsInErrorState(queue_)) DumpFencedFrames("queue in error state before the scene submit");
+    dkQueueSubmitCommands(queue_, dkCmdBufFinishList(cmd));
+    dkQueueFlush(queue_);
+    BindDescriptorSets(f);  // a new list does not inherit them
     const double acq0 = NowMs();
     int slot = dkQueueAcquireImage(queue_, swapchain_);
     t_acquire_ms_ += NowMs() - acq0;
@@ -1494,6 +1543,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
     if (swaps_ < 5) Log("swap #%u: slot %d", swaps_ + 1, slot);
     HostImage* target = swap_images_[slot];
     dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    if (f.ts_off != UINT32_MAX) dkCmdBufReportCounter(cmd, DkCounter_Timestamp, f.data.gpu + f.ts_off + 32);
+    Checkpoint(f, "acquire wait (vsync, not GPU work)");
     DkImageView tv;
     dkImageViewDefaults(&tv, &target->image);
     DkImageView const* targets[1] = {&tv};
@@ -1558,13 +1609,13 @@ class Deko3dCommandProcessor : public CommandProcessor {
       }
     }
     if (!gpu_checkpoints_ && f.ts_off != UINT32_MAX)
-      dkCmdBufReportCounter(cmd, DkCounter_Timestamp, f.data.gpu + f.ts_off + 16);
+      dkCmdBufReportCounter(cmd, DkCounter_Timestamp, f.data.gpu + f.ts_off + 48);
 #ifndef TMNT_DK_GL
     RecordFrame(f, cmd, front);
 #endif
     dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
     if (gpu_checkpoints_ && f.ts_off != UINT32_MAX)
-      dkCmdBufReportCounter(cmd, DkCounter_Timestamp, f.data.gpu + f.ts_off + 16);
+      dkCmdBufReportCounter(cmd, DkCounter_Timestamp, f.data.gpu + f.ts_off + 48);
     DkCmdList list = dkCmdBufFinishList(cmd);
     // Console 0.67 crash report: DkResult_Fail raised by the queue flush inside dkQueuePresentImage (the channel was
     // already in error from this frame's earlier work) aborted the process before any checkpoint report. Dump first.
@@ -1647,18 +1698,22 @@ class Deko3dCommandProcessor : public CommandProcessor {
     hud_window_swaps_++;
     const double elapsed = std::chrono::duration<double>(now - hud_window_start_).count();
     if (elapsed >= 1.0) {
-      // Frames drawn per second, then the main thread's busy ms per guest frame (switch_nx.cpp's busy line; the
-      // game makes 60 guest frames a second, so above 16.7 it runs slow): "30 FPS  CPU 18.7 MS".
+      // Frames drawn per second, the game speed (guest frames against 60 a second: the game counts frames for its
+      // time), the main thread's busy ms per guest frame (switch_nx.cpp's busy line, its spins included) and the GPU
+      // ms per drawn frame: "30 FPS 100%  CPU 18.7  GPU 26.1 MS".
       // DIAG: the dk_gpu_checkpoints file is on the card (a barrier after every draw; console 0.84 ran at 7 frames a second with it).
-      std::snprintf(hud_text_, sizeof(hud_text_), "%.0f FPS  CPU %.1f MS%s", hud_window_swaps_ / elapsed, rex_nx_main_busy_ms,
+      const double guest_fps = (swaps_ - hud_window_guest_) / elapsed;
+      std::snprintf(hud_text_, sizeof(hud_text_), "%.0f FPS %.0f%%  CPU %.1f  GPU %.1f MS%s", hud_window_swaps_ / elapsed,
+                    guest_fps / 0.6, rex_nx_main_busy_ms, gpu_frames_ ? t_gpu_ms_ / gpu_frames_ : 0.0,
                     gpu_checkpoints_ ? "  DIAG" : trail_ ? "  TRAIL" : "");  // TRAIL: a report per draw, the fps is a little low
+      hud_window_guest_ = swaps_;
       std::sort(shown_ms_.begin(), shown_ms_.end());
       const size_t sn = shown_ms_.size();
       const size_t le34 = std::upper_bound(shown_ms_.begin(), shown_ms_.end(), 34.0) - shown_ms_.begin();
-      std::printf("[nx] dk time/s: draws+resolves %.0f ms, acquire %.0f ms, fence wait %.0f ms, gpu %.0f ms/%u frames, over %u frames (%.0f ms window); "
+      std::printf("[nx] dk time/s: guest %.1f fps, draws+resolves %.0f ms, acquire %.0f ms, fence wait %.0f ms, gpu %.0f ms/%u frames, over %u frames (%.0f ms window); "
                   "draw phases ms: sync %.0f setup %.0f tex %.0f state %.0f vtx %.0f uni %.0f draw %.0f; uniform uploads vs %u ps %u sys %u; vertex data copied %u KB cached %u KB reused %u KB, frame data peak %u KB; texture bind hits %u; late writes %u; "
                   "shown %zu: interval p50 %.1f p95 %.1f ms, %zu%% <= 34 ms\n",
-                  t_draw_ms_, t_acquire_ms_, t_fence_ms_, t_gpu_ms_, gpu_frames_, hud_window_swaps_, elapsed * 1000.0, t_phase_ms_[0], t_phase_ms_[1],
+                  guest_fps, t_draw_ms_, t_acquire_ms_, t_fence_ms_, t_gpu_ms_, gpu_frames_, hud_window_swaps_, elapsed * 1000.0, t_phase_ms_[0], t_phase_ms_[1],
                   t_phase_ms_[2], t_phase_ms_[3], t_phase_ms_[4], t_phase_ms_[5], t_phase_ms_[6], uni_uploads_[0], uni_uploads_[1],
                   uni_uploads_[2], vtx_copied_bytes_ >> 10, vtx_cached_bytes_ >> 10, vtx_reused_bytes_ >> 10, data_peak_ >> 10, texbind_hits_, late_writes_, sn, sn ? shown_ms_[sn / 2] : 0.0, sn ? shown_ms_[sn * 95 / 100] : 0.0, sn ? le34 * 100 / sn : 0);
       // Every 10th window: what the port holds. All of it is bounded: the pools are created once at their full size
@@ -1675,8 +1730,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
                     "instanced draws skipped (not resolved to one instance) %u; gpfifo entries in one kickoff: max %u of 2048%s\n",
                     heap_used >> 20, heap_arena >> 20, images_.used >> 20, images_.size >> 20, image_count_, free_images_.size(),
                     code_.used >> 10, code_.size >> 10, shaders_.size(), stream_cache_.used >> 20, stream_cache_.size >> 20, copies_.size(),
-                    cache_resets_, std::max(frames_[0].data.peak, frames_[1].data.peak) >> 10, frames_[0].data.size >> 10,
-                    std::max(frames_[0].staging.peak, frames_[1].staging.peak) >> 10, frames_[0].staging.size >> 10, ring_flushes_,
+                    cache_resets_, std::max({frames_[0].data.peak, frames_[1].data.peak, frames_[2].data.peak}) >> 10, frames_[0].data.size >> 10,
+                    std::max({frames_[0].staging.peak, frames_[1].staging.peak, frames_[2].staging.peak}) >> 10, frames_[0].staging.size >> 10, ring_flushes_,
                     inst_skipped_, unsigned(rex_nx_kick_max), gpu_checkpoints_ ? " (dk_gpu_checkpoints is on)" : "");
       }
       shown_ms_.clear();
@@ -1720,10 +1775,6 @@ class Deko3dCommandProcessor : public CommandProcessor {
   }
 
  private:
-  // Whether the next frame is drawn (hcu-switch's 30skip). 60: every frame. 30: not the frame after a drawn one, and not
-  // one the GPU has no free frame slot for yet (its fence is still pending) instead of waiting: the guest keeps its 60
-  // frames a second (the command processor still runs every packet: fences, write-backs, the guest's waits), the game
-  // keeps its speed, every second frame is shown.
   // The draws of a frame whose fence did not signal, by shader pair in order of first use (the hang's suspects).
   void LogHungFrame(const Frame& f) {
     std::vector<std::pair<std::pair<uint64_t, uint64_t>, uint32_t>> pairs;
@@ -1759,42 +1810,64 @@ class Deko3dCommandProcessor : public CommandProcessor {
     std::fflush(stdout);
   }
 
+  // Whether the next frame is drawn. "60": every frame; "30": a frame whose swap is due on the 30 Hz clock (Due30). In
+  // both, not one the GPU has no free frame slot for (DecideFrame): the guest keeps its 60 frames a second (the command
+  // processor still runs every packet: fences, write-backs, the guest's waits), so the game keeps its speed. Until 0.113
+  // "60" waited for the GPU instead, and the level ran at half speed.
   void NextFrame(bool drawn) {
-    if (!(skip_odd_ && frames_[frame_].fenced) || dkFenceWait(&frames_[frame_].fence, 0) == DkResult_Success) busy_run_ = 0;
-    skip_frame_ = false;
-    if (skip_odd_ && drawn) {
+    skip_frame_ = skip_odd_ && !Due30(drawn);
+    busy_pending_ = !skip_frame_;
+  }
+  // The "30" clock (hcu-switch 582823f, ae119a3), in steps of 33.3 ms. Each drawn swap moves the due time one step on, but
+  // never to less than 21.3 ms after that swap (a late frame is made up only in part). The next frame is drawn when its
+  // swap, predicted as this swap plus the average of the last two guest intervals, is at most 2.3 ms before the due
+  // time. Two frames in a row are drawn only when the guest's frames are over 19 ms. Host simulation: a 60 fps guest
+  // shows 30, gaps 29.5-37.2 ms; 50 fps: 29 (the old rule, every second frame: 25); a 30 Hz scene: every frame.
+  bool Due30(bool drawn) {
+    constexpr double kStep = 1000.0 / 30.0;
+    if (drawn) due30_ms_ = std::max(due30_ms_ + kStep, swap_ms_ + kStep - 12.0);
+    return swap_ms_ + swap_dt_ms_ + 2.3 >= due30_ms_;
+  }
+  // At the frame's first draw, copy or swap (the only entry points that record): the busy poll and the start that
+  // NextFrame left pending. A poll right after the swap found a GPU frame that was done a moment later still pending.
+  void DecideFrame() {
+    if (!busy_pending_) return;
+    busy_pending_ = false;
+    Frame& f = frames_[frame_];
+    // A wait with a timeout also asks the GPU channel for its error; one of 0 does not (hcu-switch 0.273).
+    if (f.fenced && dkFenceWait(&f.fence, busy_run_ % 30 == 29 ? 1000000ll : 0) != DkResult_Success) {
       skip_frame_ = true;
-    } else if (skip_odd_ && frames_[frame_].fenced && dkFenceWait(&frames_[frame_].fence, 0) != DkResult_Success) {
-      skip_frame_ = true;
+      busy_skips_++;
       if (++busy_run_ == 120) {
-        LogHungFrame(frames_[frame_]);
+        LogHungFrame(f);
         if (gpu_checkpoints_ || trail_) {
           // Save the live snapshot before a driver error check can abort the process.
-          ReportCheckpoints(frames_[frame_], true);
-          const DkResult result = dkFenceWait(&frames_[frame_].fence, 10000000ll);
+          ReportCheckpoints(f, true);
+          const DkResult result = dkFenceWait(&f.fence, 10000000ll);
           Log("pending frame %u: diagnostic fence wait result %d, queue error %d", frame_, int(result),
               int(dkQueueIsInErrorState(queue_)));
         }
       }
-      busy_skips_++;
+      return;
     }
-    if (!skip_frame_ && !begun_) {
+    busy_run_ = 0;
+    if (!begun_) {
       BeginFrame();
       begun_ = true;
     }
   }
 
   // The frame-rate mode (the settings menu, nx_menu.cpp; read at start and every 60 swaps, so it switches during a run).
-  // "60" = every frame drawn. "30" = hcu-switch's 30skip (NextFrame): the guest keeps 60 frames a second, every second
-  // one is drawn. TMNT counts frames for its game time: a 30 Hz present or 30 Hz vblanks (Castlevania's "30", console
-  // 0.50) ran it at half speed. A skipped frame of "30" waits for no vblank,
-  // so IssueSwap holds every swap to 60 a second (console 0.53: the menus ran at 120 swaps a second).
+  // "60" = every frame the GPU has a slot for, "30" = one per 33.3 ms (NextFrame): the guest keeps 60 frames a second in
+  // both. TMNT counts frames for its game time: a 30 Hz present or 30 Hz vblanks (Castlevania's "30", console 0.50)
+  // ran it at half speed.
   void ReadFpsMode() {
     if (!debug_dir_.empty() && unlink((debug_dir_ + "record_now").c_str()) == 0) rex_nx_debug_record_set(1);
     const bool skip = rex_nx_setting_fps_mode() == 1;
     if (skip == skip_odd_ && swaps_) return;
     skip_odd_ = skip;
-    std::printf("[nx] gpu: fps mode %s from swap #%u (%u frames skipped for a busy GPU so far)\n", skip ? "30 (every second frame drawn)" : "60",
+    due30_ms_ = 0;
+    std::printf("[nx] gpu: fps mode %s from swap #%u (%u frames skipped for a busy GPU so far)\n", skip ? "30 (a frame per 33.3 ms drawn)" : "60 (each frame the GPU has a slot for)",
                 swaps_, busy_skips_);
     std::fflush(stdout);
   }
@@ -1804,7 +1877,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
   // The file <TMNT_DK_DUMP_DIR>/skip_on does the same while it exists (checked every 8 swaps): fast forward
   // through loading screens, then delete it.
   bool Skipping() const {
-    if (skip_frame_) return true;  // the 30 mode (NextFrame)
+    if (skip_frame_) return true;  // NextFrame, DecideFrame
 #ifdef TMNT_DK_GL
     static const uint32_t start = std::getenv("TMNT_DK_START_SWAP") ? uint32_t(std::atoi(std::getenv("TMNT_DK_START_SWAP"))) : 0;
     static const char* dir = std::getenv("TMNT_DK_DUMP_DIR");
@@ -1870,15 +1943,15 @@ class Deko3dCommandProcessor : public CommandProcessor {
       first_missing++;
     }
     // The same in the log, with the frame's own timestamps: bottom 0/0 = the GPU did not reach the frame's end.
-    const uint64_t none[4] = {};
+    const uint64_t none[8] = {};
     const uint64_t* ts = f.ts_off != UINT32_MAX ? reinterpret_cast<const uint64_t*>(f.data.cpu + f.ts_off) : none;
     Log("GPU frame %u, swap %u: %zu of %zu reports done in a row, timestamps top %llu/%llu bottom %llu/%llu", uint32_t(&f - frames_),
         f.checkpoint_swap, first_missing, f.checkpoints.size(), (unsigned long long)ts[0], (unsigned long long)ts[1],
-        (unsigned long long)ts[2], (unsigned long long)ts[3]);
+        (unsigned long long)ts[6], (unsigned long long)ts[7]);
     if (first_missing) Log("  last done: %zu %s", first_missing - 1, f.checkpoints[first_missing - 1].c_str());
     if (first_missing < f.checkpoints.size()) Log("  first missing: %zu %s", first_missing, f.checkpoints[first_missing].c_str());
     std::fprintf(out, "timestamps top %llu/%llu bottom %llu/%llu\n", (unsigned long long)ts[0], (unsigned long long)ts[1],
-                 (unsigned long long)ts[2], (unsigned long long)ts[3]);
+                 (unsigned long long)ts[6], (unsigned long long)ts[7]);
     if (first_missing) std::fprintf(out, "last consecutive completed: %zu %s\n", first_missing - 1, f.checkpoints[first_missing - 1].c_str());
     else std::fprintf(out, "last consecutive completed: none\n");
     if (first_missing < f.checkpoints.size()) std::fprintf(out, "first missing: %zu %s\n", first_missing, f.checkpoints[first_missing].c_str());
@@ -1939,7 +2012,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     std::vector<std::pair<std::string, Group>> sorted(groups.begin(), groups.end());
     std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.second.total > b.second.total; });
     char header[256];
-    std::snprintf(header, sizeof(header), "GPU step times, swap %u: %zu steps, frame top to bottom %.3f ms, steps sum %.3f ms, %u reports missing or out of order",
+    std::snprintf(header, sizeof(header), "GPU step times, swap %u: %zu steps, scene (no acquire wait, no present) %.3f ms, steps sum %.3f ms, %u reports missing or out of order",
                   f.checkpoint_swap, f.checkpoints.size(), t1 > t0 ? ms(t1 - t0) : 0.0, ms(sum), bad);
     const char* kNoBarriers = "Reports have no barriers: one step's time can leak into its neighbours; trust group totals, not single steps.";
     auto group_line = [&](const std::pair<std::string, Group>& e, char* out, size_t size) {
@@ -1980,7 +2053,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
       if (r != DkResult_Success) {
         Log("frame %u: fence wait result %d (GPU hang?)", frame_, int(r));
         NoteFaultedFrame(f);
-      } else if (ts && !ts[2] && !ts[3]) {
+      } else if (ts && !ts[6] && !ts[7]) {
         Log("frame %u: fence done without its end timestamp (GPU fault)", frame_);
         NoteFaultedFrame(f);
       } else {
@@ -2017,8 +2090,9 @@ class Deko3dCommandProcessor : public CommandProcessor {
       const uint64_t* r = reinterpret_cast<const uint64_t*>(f.data.cpu + f.ts_off);
       const uint64_t t0 = r[1] ? r[1] : r[0], t1 = r[3] ? r[3] : r[2];
       if (gpu_frames_ < 3) Log("gpu timestamps: top %llu/%llu bottom %llu/%llu", (unsigned long long)r[0], (unsigned long long)r[1],
-                               (unsigned long long)r[2], (unsigned long long)r[3]);
-      if (t1 > t0) { t_gpu_ms_ += double(dkTimestampToNs(t1 - t0)) / 1e6; gpu_frames_++; }
+                               (unsigned long long)r[6], (unsigned long long)r[7]);
+      // The scene plus the present pass: the acquire wait between them is the vblank, not GPU work.
+      if (t1 > t0) { t_gpu_ms_ += double(dkTimestampToNs(t1 - t0 + (r[7] > r[5] ? r[7] - r[5] : 0))) / 1e6; gpu_frames_++; }
       f.ts_off = UINT32_MAX;
     }
     RestampRecentPages();
@@ -2043,18 +2117,23 @@ class Deko3dCommandProcessor : public CommandProcessor {
     f.texbinds.clear();
     dkCmdBufClear(f.cmdbuf);
     dkCmdBufAddMemory(f.cmdbuf, cmdmem_.block, f.cmd_offset, kFrameCmdBytes);
-    f.ts_off = f.data.Alloc(32, 16);
+    // Four reports: the scene's top and end, the present pass's start and end (IssueSwap).
+    f.ts_off = f.data.Alloc(kTimestampBytes, 16);
     if (f.ts_off != UINT32_MAX) {
-      std::memset(f.data.cpu + f.ts_off, 0, 32);
+      std::memset(f.data.cpu + f.ts_off, 0, kTimestampBytes);
       dkCmdBufReportCounter(f.cmdbuf, DkCounter_TimestampPipelineTop, f.data.gpu + f.ts_off);
     }
     if (gpu_checkpoints_ || trail_) std::memset(f.checkpoint_data.cpu, 0, kMaxCheckpoints * 16);
-    dkCmdBufBindImageDescriptorSet(f.cmdbuf, descriptors_.gpu + f.desc_offset, kMaxImageDescriptors);
-    dkCmdBufBindSamplerDescriptorSet(f.cmdbuf, descriptors_.gpu + sampler_desc_offset_, kSamplerCount);
+    BindDescriptorSets(f);
     std::fill(std::begin(bound_colors_), std::end(bound_colors_), nullptr);
     bound_depth_ = nullptr;
     f.vs_uni = f.ps_uni = f.sys_uni = f.tsize_uni = UINT32_MAX;
     f.vs_uni_shader = f.ps_uni_shader = nullptr;
+  }
+
+  void BindDescriptorSets(Frame& f) {
+    dkCmdBufBindImageDescriptorSet(f.cmdbuf, descriptors_.gpu + f.desc_offset, kMaxImageDescriptors);
+    dkCmdBufBindSamplerDescriptorSet(f.cmdbuf, descriptors_.gpu + sampler_desc_offset_, kSamplerCount);
   }
 
   // Every register write of the command stream (SET_CONSTANT, LOAD_ALU_CONSTANT, REG_RMW ...) comes through here:
@@ -2263,8 +2342,10 @@ class Deko3dCommandProcessor : public CommandProcessor {
     // Depth targets get the hardware Z compression (deko3d pickImageMemoryKind: Z24S8 -> NvKind_Z24S8_2CZ, which
     // needs block-linear tiling and an Image memblock: the image pool has both and already hosts the compressed
     // swapchain). No CopyImage takes a depth target; ResolveDepth samples it, which the kind allows (renut §13/§16).
+    // Colour targets get the colour compression too, as in every renut port (a memory kind: copies read it right). The
+    // file sdmc:/switch/tmnt/dk_no_color_comp turns it off for an A/B.
     HostImage* img = CreateImage(pitch, rows, format,
-                                 is_depth ? DkImageFlags_UsageRender | DkImageFlags_HwCompression : DkImageFlags_UsageRender,
+                                 is_depth || color_comp_ ? DkImageFlags_UsageRender | DkImageFlags_HwCompression : DkImageFlags_UsageRender,
                                  is_depth);
     if (!img) return nullptr;
     img->edram_base = edram_base;
@@ -2928,8 +3009,9 @@ class Deko3dCommandProcessor : public CommandProcessor {
     dkQueueSubmitCommands(queue_, dkCmdBufFinishList(f.cmdbuf));
     dkQueueWaitIdle(queue_);
     data_peak_ = std::max(data_peak_, f.data.used);
-    f.data.used = f.ts_off != UINT32_MAX ? f.ts_off + 32 : 0;  // the frame's timestamps stay
+    f.data.used = f.ts_off != UINT32_MAX ? f.ts_off + kTimestampBytes : 0;  // the frame's timestamps stay
     frame_serial_++;  // the ring copies of FindCopy are gone
+    BindDescriptorSets(f);
     f.vs_uni = f.ps_uni = f.sys_uni = f.tsize_uni = UINT32_MAX;
     f.vs_uni_shader = f.ps_uni_shader = nullptr;
     ring_flushes_++;
@@ -3452,6 +3534,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
   bool restore_fs_ = false;
   bool present_target_ = false;
   bool no_variants_ = false;  // the file dk_no_variants: no pixel shader variants (IssueDrawImpl)
+  bool color_comp_ = true;    // colour targets with the hardware compression (TargetImage)
   bool no_stencil_ = false;   // the file dk_no_stencil: no stencil test, stencil-only draws skipped (IssueDrawImpl)
 #ifndef TMNT_DK_GL
   // Port menu RECORD 5 SEC (nx_menu.cpp, switch/host/frame_recorder.cpp, from hcu-switch): the 1920x1080 guest front buffer of each
@@ -3510,8 +3593,11 @@ class Deko3dCommandProcessor : public CommandProcessor {
   bool skip_frame_ = false; // this frame is not drawn (NextFrame)
   std::unordered_set<uint64_t> ok_pairs_, skip_pairs_;  // PairKey: ran in a finished frame / skipped (dk_skip)
   uint32_t busy_run_ = 0;   // frames skipped in a row for a busy GPU
-  std::chrono::steady_clock::time_point next_swap_{};  // the "30" swap limiter (IssueSwap)
+  std::chrono::steady_clock::time_point next_swap_{};  // the 60 swaps a second limiter (IssueSwap)
   bool begun_ = true;       // frames_[frame_] is ready for recording (BeginFrame ran)
+  bool busy_pending_ = false;  // DecideFrame has not run for this frame yet
+  double due30_ms_ = 0;     // the time the next drawn frame of the "30" mode is due at (Due30); 0 = now
+  double swap_ms_ = 0, swap_prev_ms_ = 0, swap_dt_ms_ = 0;  // the last guest swap, the one before, their average interval
   uint32_t busy_skips_ = 0;
   double shown_last_ms_ = 0;      // the last present (the shown-frame intervals of the dk time/s line)
   std::vector<double> shown_ms_;
@@ -3566,7 +3652,12 @@ class Deko3dCommandProcessor : public CommandProcessor {
   uint32_t data_peak_ = 0;  // the fullest frame data ring of the second, bytes
   uint32_t texbind_hits_ = 0;  // texture bindings served by the frame's cache
   bool vs_consts_dirty_ = true, ps_consts_dirty_ = true;  // WriteRegister
-  char hud_text_[32] = "";  // what the present pass draws top-left ("30 FPS  CPU 18.7 MS")
+  char hud_text_[48] = "";  // what the present pass draws top-left ("30 FPS 100%  CPU 18.7  GPU 26.1 MS")
+  uint32_t hud_window_guest_ = 0;  // swaps_ at the start of the one-second window (guest frames, skipped ones too)
+  // CountSpeed's window: level swap intervals, the long ones, the busy skips before it, the worst window in %.
+  double speed_ms_ = 0, speed_last_ms_ = 0, speed_worst_ = 0;
+  uint32_t speed_swaps_ = 0, speed_long_ = 0, speed_busy_ = 0, last_drawn_draws_ = 0;
+  bool speed_prev_level_ = false;
   uint32_t image_count_ = 0, uploads_ = 0, reuploads_ = 0;
   uint64_t upload_bytes_ = 0;
   uint32_t frame_draws_ = 0, frame_clears_ = 0, frame_resolves_ = 0, frame_skipped_ = 0, frame_stencil_ = 0, frame_stencil_only_ = 0, frame_missing_ = 0,
