@@ -136,7 +136,10 @@ def cmd_tables(gen_dir):
              '  switch (cb) {']
     lines += [f'    case 0x{b:08X}ull: return 0x{t:08X}ull;' for b, t in sorted(table.items())]
     lines += ['    default: return 0;', '  }', '}', '#define REX_DLL_TABLE_SLOT(cb) rex_dll_table_slot(cb)', '']
-    open(os.path.join(gen_dir, 'rex_dll_tables.h'), 'w', newline='\n').write('\n'.join(lines))
+    path, text = os.path.join(gen_dir, 'rex_dll_tables.h'), '\n'.join(lines)
+    # The precompiled header includes it: a new mtime alone rebuilds every generated file.
+    if not os.path.exists(path) or open(path, encoding='utf-8').read() != text:
+        open(path, 'w', newline='\n').write(text)
     print(f'{len(mods)} modules, {len(table)} slots, {end - TABLE_START:#x} bytes of tables')
 
 
