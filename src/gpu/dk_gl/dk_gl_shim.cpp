@@ -11,11 +11,13 @@
 //   - Commands are recorded and run at dkQueueSubmitCommands, reading the memory blocks then (as the GPU
 //     does), so a backend that rewrites memory before the GPU has used it shows the same fault here.
 // Env: TMNT_DK_GL_DUMP=<dir>[:<every N swaps>] writes <dir>/swap-NNNNNN.ppm (default every 30).
+//      TMNT_DK_GL_NODRAW=<file>: no GL draws while that file exists (CPU profiles of the guest at full speed).
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GL/glcorearb.h>
 #include <GL/glext.h>
 #include <dlfcn.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -170,6 +172,7 @@ struct Globals {
   GLuint fbo = 0, fbo_read = 0, vao = 0;
   GLuint scratch_buffers[3] = {};
   uint32_t dump_every = 30;
+  bool nodraw = false;
   std::string dump_dir;
   uint32_t presents = 0;
   uint64_t gl_errors = 0;
@@ -428,6 +431,18 @@ GLuint ProgramFor(const ShaderData* vs, const ShaderData* gs, const ShaderData* 
     GLenum type = s->stage == DkStage_Vertex ? GL_VERTEX_SHADER : s->stage == DkStage_Geometry ? GL_GEOMETRY_SHADER : GL_FRAGMENT_SHADER;
     GLuint sh = glCreateShader(type);
     std::string text = PatchGlsl(G.shaders[s->id].source, s->stage);
+    // deko3d draws when the vertex shader does not write an input of the pixel shader; the GL linker refuses the pair
+    // (most of the level's 3D pairs). Such an input becomes a zero.
+    if (s == fs) {
+      const std::string& prev = G.shaders[(gs ? gs : vs)->id].source;
+      for (int n = 0; n < 16; n++) {
+        const std::string loc = "layout(location = " + std::to_string(n) + ") ";
+        const std::string in = loc + "in vec4 i_" + std::to_string(n) + ";";
+        size_t at = text.find(in);
+        if (at != std::string::npos && prev.find(loc + "out ") == std::string::npos)
+          text.replace(at, in.size(), "vec4 i_" + std::to_string(n) + " = vec4(0.0);");
+      }
+    }
     const char* p = text.c_str();
     glShaderSource(sh, 1, &p, nullptr);
     glCompileShader(sh);
@@ -569,6 +584,7 @@ GLenum PrimitiveOf(DkPrimitive p, bool& quads) {
 
 // Runs the draw with the state accumulated in E. `indices` (host copy) is set for indexed draws.
 void RunDraw(DkPrimitive prim, uint32_t count, uint32_t first, int32_t vertex_offset, bool indexed) {
+  if (G.nodraw) return;
   const ShaderData* vs = reinterpret_cast<const ShaderData*>(E.shaders[DkStage_Vertex]);
   const ShaderData* gs = reinterpret_cast<const ShaderData*>(E.shaders[DkStage_Geometry]);
   const ShaderData* fs = reinterpret_cast<const ShaderData*>(E.shaders[DkStage_Fragment]);
@@ -1076,6 +1092,7 @@ int dkQueueAcquireImage(DkQueue, DkSwapchain s) {
 void dkQueuePresentImage(DkQueue, DkSwapchain s, int slot) {
   G.presents++;
   if (P.On()) P.Present(slot);
+  if (const char* f = std::getenv("TMNT_DK_GL_NODRAW")) G.nodraw = access(f, F_OK) == 0;
   if (!G.dump_dir.empty() && G.dump_every && (G.presents % G.dump_every == 0 || G.presents == 1)) {
     char path[512];
     std::snprintf(path, sizeof(path), "%s/swap-%06u.ppm", G.dump_dir.c_str(), G.presents);
