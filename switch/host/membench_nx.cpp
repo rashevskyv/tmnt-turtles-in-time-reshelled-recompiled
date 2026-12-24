@@ -25,6 +25,28 @@ double ms_since(u64 start) {
     return (double)armTicksToNs(armGetSystemTick() - start) / 1e6;
 }
 
+}  // namespace
+
+// Dependent loads, one cache line in each of 4096 pages (16 MB): the lines fit in the L2 cache, their pages do not fit
+// in the TLB, so the time shows the page size of the mapping. Overwrites the lines. memory_nx.cpp prints it per block.
+extern "C" double rex_nx_page_chase(uint8_t* p) {
+    constexpr size_t kPages = 4096, kLaps = 64;
+    const auto line = [p](size_t n) {
+        const size_t page = n * 1367 % kPages;  // odd factor: every page once, no order a prefetcher follows
+        return p + page * 4096 + page / 32 % 64 * 64;  // two lines in each set of the L2 cache
+    };
+    for (size_t n = 0; n < kPages; n++) *reinterpret_cast<uint8_t* volatile*>(line(n)) = line(n + 1);
+    uint8_t* at = line(0);
+    u64 t = 0;
+    for (size_t n = 0; n < kPages * (kLaps + 1); n++) {
+        if (n == kPages) t = armGetSystemTick();  // the first lap fills the cache
+        at = *reinterpret_cast<uint8_t* volatile*>(at);
+    }
+    return ms_since(t) * 1e6 / (kPages * kLaps);
+}
+
+namespace {
+
 void bench(const char* name, uint8_t* p) {
     MemoryInfo info{};
     u32 page_info = 0;
@@ -60,10 +82,10 @@ void bench(const char* name, uint8_t* p) {
     idx = 0;
     for (size_t n = 0; n < kChaseSteps; n++) idx = (size_t)links[idx];
     const double chase_ns = ms_since(t) * 1e6 / kChaseSteps;
-    std::printf("[nx] membench %s: write %.0f MB/s, read %.0f MB/s, memcpy %.0f MB/s, dependent load %.1f ns"
-                " (type 0x%X, attr 0x%X, perm 0x%X, sum %llx)\n",
+    std::printf("[nx] membench %s: write %.0f MB/s, read %.0f MB/s, memcpy %.0f MB/s, dependent load %.1f ns, from "
+                "another page %.1f ns (type 0x%X, attr 0x%X, perm 0x%X, sum %llx)\n",
                 name, kSize / (write_ms / 1000.0) / 1048576.0, kSize / (read_ms / 1000.0) / 1048576.0,
-                (kSize / 2) / (copy_ms / 1000.0) / 1048576.0, chase_ns, info.type, info.attr, info.perm,
+                (kSize / 2) / (copy_ms / 1000.0) / 1048576.0, chase_ns, rex_nx_page_chase(p), info.type, info.attr, info.perm,
                 (unsigned long long)(sum + idx));
 }
 

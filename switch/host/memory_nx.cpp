@@ -14,6 +14,7 @@
 
 extern "C" char* fake_heap_start;  // libnx: newlib's sbrk works inside [start, end)
 extern "C" char* fake_heap_end;
+extern "C" double rex_nx_page_chase(uint8_t* p);  // membench_nx.cpp
 
 #include <rex/memory/utils.h>
 #include <rex/system/xmemory.h>
@@ -122,11 +123,12 @@ bool map_block(Block& block) {
                     at, block.size >> 20, rc);
         return false;
     }
+    const double far_ns = rex_nx_page_chase(at);
     // The owner view does not show the source's contents (the probe): zero it here.
     std::memset(at, 0, block.size);
     block.mapped = true;
-    std::printf("[nx_memory] mapped guest 0x%llX, %zu MB at %p\n", (unsigned long long)block.guest_start,
-                block.size >> 20, at);
+    std::printf("[nx_memory] mapped guest 0x%llX, %zu MB at %p, a load from another page %.1f ns\n",
+                (unsigned long long)block.guest_start, block.size >> 20, at, far_ns);
     return true;
 }
 
@@ -255,9 +257,13 @@ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, siz
     if (arena.base) {
         return 1;
     }
+    // virtmemFindAslr's second argument is a guard size, not an alignment: up to 0.131 the arena started off a 2 MB
+    // boundary (0x7a612d0000), so the kernel mapped all guest memory in 4 KB pages. Take 2 MB more, round the start up.
+    constexpr uintptr_t kLargePage = 0x200000;
     virtmemLock();
-    void* at = virtmemFindAslr(length, 0x10000);
+    void* at = virtmemFindAslr(length + kLargePage, 0x10000);
     if (at) {
+        at = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(at) + kLargePage - 1) & ~(kLargePage - 1));
         arena.reservation = virtmemAddReservation(at, length);
     }
     virtmemUnlock();
