@@ -1610,7 +1610,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
         u[0] = float(kPresentWidth); u[1] = float(kPresentHeight); u[2] = draw ? float(ov.cols) : 0.0f; u[3] = float(ov.rows);
         u[4] = float(ov.x); u[5] = float(ov.y); u[6] = float(6 * ov.scale); u[7] = float(8 * ov.scale);
         u[8] = float(ov.scale ? ov.scale : 1); u[9] = 0.85f; u[10] = ov.box ? 1.0f : 0.0f;
-        u[11] = !front->scaled && front->width == kPresentWidth && front->height == kPresentHeight ? 0.0f : 1.0f;  // area average
+        u[11] = !front->scaled && front->width == kPresentWidth && front->height == kPresentHeight ? 0.0f : 1.0f;  // 1 = four taps
         std::memcpy(u + 12, ov.row_rgb, sizeof(ov.row_rgb));
         std::memcpy(u + 12 + 64, ov.cells, sizeof(ov.cells));
         DkBufExtents hud_buf{f.data.gpu + hud_off, kHudBytes};
@@ -2044,7 +2044,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
       } else {
         size_t end = text.find(' ');
         const std::string first = text.substr(0, end);
-        if (end != std::string::npos && (first == "depth" || first == "present" || (first == "resolve" && text.compare(end, 7, " clear ") == 0)))
+        if (end != std::string::npos && (first == "depth" || first == "present" || (first == "resolve" && text.compare(end, 7, " clear ") == 0) ||
+                                         (first == "compose" && text.compare(end, 7, " depth ") == 0)))
           end = text.find(' ', end + 1);
         key = text.substr(0, end);
       }
