@@ -1,9 +1,9 @@
 // rex::memory for Horizon (replaces memory_posix.cpp). The guest arena is a 4.5 GB address-space
 // reservation (libnx virtmem) with at most 8 code-memory blocks placed at base + guest address,
-// each backed by RAM from libnx's heap. Only one R/W view of the 512 MB physical memory exists
-// (the 0xA0000000 block): the 0xC0000000, 0xE0000000, raw-physical and 0x90000000 views are folded
-// onto their blocks in software (xmemory.h TranslateVirtual, the codegen pch's
-// REX_PHYS_HOST_OFFSET). Reasons: CLAUDE.md "Horizon memory probe on hardware".
+// each backed by RAM from libnx's heap. The 0x7F000000, 0x90000000, 0xC0000000 and 0xE0000000 views are real
+// mirrors of the 0x80000000 and 0xA0000000 blocks (map_mirrored_block): generated code uses base + guest address
+// without a test. The SDK's host code still folds those views onto their blocks (xmemory.h TranslateVirtual),
+// which gives the same bytes.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -36,6 +36,8 @@ struct Block {
     size_t size;
     Handle handle;
     bool mapped;
+    uint8_t* backing = nullptr;  // blocks with mirrors only (map_mirrored_block): the heap pages
+    uint8_t* shadow = nullptr;   // and their code alias, the source of every view
 };
 // The blocks, keyed by the guest address of the view that asks for them. The sizes are the RAM
 // budget (~1 GB of the 3.2 GB title takeover gives); the SDK heaps allocate bottom-up on the
@@ -49,8 +51,21 @@ Block blocks[] = {
     {0xA0000000, 512u << 20, INVALID_HANDLE, false},  // the physical arena (one view)
 };
 
-// The views that are folded onto a block (xmemory.h TranslateVirtual, the codegen pch): the same
-// fold for the commit checks below.
+// The guest's other views of a block, with fold_guest's offsets. The generated code reads and writes through them.
+struct Mirror {
+    uint64_t guest_start, block_start;
+    size_t offset, size;
+    bool mapped;
+};
+Mirror mirrors[] = {
+    {0x7F000000, 0xA0000000, 0, 16u << 20, false},                    // GPU writeback, locked L2 cache
+    {0x90000000, 0x80000000, 0, 256u << 20, false},                   // the XEX image, 4 KB pages
+    {0xC0000000, 0xA0000000, 0, 512u << 20, false},                   // physical memory, 16 MB pages
+    {0xE0000000, 0xA0000000, 0x1000, (512u << 20) - 0x1000, false},   // physical memory, 4 KB pages, one page on
+};
+
+// The views that are folded onto a block by the SDK's host code (xmemory.h TranslateVirtual): the same fold for the
+// commit checks below.
 uint64_t fold_guest(uint64_t guest) {
     if (guest >= 0xE0000000ull) return 0xA0000000ull + (guest - 0xE0000000ull) + 0x1000;
     if (guest >= 0xC0000000ull) return guest - 0x20000000ull;
@@ -91,6 +106,79 @@ void print_heap_state(const char* when) {
 uint8_t* pool = nullptr;
 size_t pool_size = 0, pool_used = 0;
 
+// The SDK's failure path tears the presenter down from this thread and crashes in free(); a readable log line and a
+// clean exit are worth more than a crash report (console 0.63).
+[[noreturn]] void give_up(const char* why) {
+    print_heap_state("at the failure");
+    std::printf("[nx] fatal: %s; exiting\n", why);
+    std::fflush(stdout);
+    fsync(fileno(stdout));
+    svcExitProcess();
+}
+
+// 0xCE01 = the kernel has no memory blocks or page tables left. They are the whole console's, and a game that just
+// closed may still hold them (mk9-nx 1.0.5): try again for up to 5 s.
+template <typename F>
+void map_step(const char* what, uint64_t guest, F call) {
+    Result rc = call();
+    for (int i = 0; rc == 0xCE01 && i < 50; i++) {
+        svcSleepThread(100'000'000);
+        rc = call();
+    }
+    if (R_SUCCEEDED(rc)) return;
+    std::printf("[nx_memory] %s of guest 0x%llX failed: 0x%X\n", what, (unsigned long long)guest, rc);
+    give_up("the guest memory views could not be mapped");
+}
+
+// Do all views show the same bytes? Writes through each view, reads through the block and the other way round.
+void check_mirror(uint8_t* block, const Mirror& m) {
+    uint8_t* view = arena.base + m.guest_start;
+    for (size_t at : {size_t(0), size_t(0xFFC), m.size / 2, m.size - 4}) {
+        auto* a = reinterpret_cast<volatile uint32_t*>(block + m.offset + at);
+        auto* b = reinterpret_cast<volatile uint32_t*>(view + at);
+        *a = 0x51A5E000u + uint32_t(at >> 12);
+        const uint32_t down = *b;
+        *b = 0xA77E0000u ^ uint32_t(at);
+        if (down != 0x51A5E000u + uint32_t(at >> 12) || *a != (0xA77E0000u ^ uint32_t(at))) {
+            std::printf("[nx_memory] view 0x%llX + 0x%zX is not its block's memory\n", (unsigned long long)m.guest_start, at);
+            give_up("the guest memory views do not agree");
+        }
+    }
+}
+
+// A block that the guest sees at more than one address. Heap memory can not be mapped twice, a code alias of it can:
+// heap -> svcMapProcessCodeMemory (the shadow) -> R/W -> svcMapProcessMemory of the shadow into each view. The route of
+// renut_nx_ultimate_base/sdk/src/core/guest_memory_switch.cpp. It needs the process handle from hbloader: a pseudo
+// handle gives 0xE401 (invalid handle).
+void map_mirrored_block(Block& block, uint8_t* at) {
+    const Handle self = envGetOwnProcessHandle();
+    constexpr size_t kLargePage = 0x200000;
+    map_step("code alias", block.guest_start, [&] {
+        virtmemLock();
+        const auto found = reinterpret_cast<uintptr_t>(virtmemFindCodeMemory(block.size + kLargePage, 0x10000));
+        block.shadow = reinterpret_cast<uint8_t*>((found + kLargePage - 1) & ~(kLargePage - 1));
+        const Result rc = found ? svcMapProcessCodeMemory(self, reinterpret_cast<u64>(block.shadow),
+                                                          reinterpret_cast<u64>(block.backing), block.size)
+                                : MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+        virtmemUnlock();
+        return rc;
+    });
+    const u64 shadow = reinterpret_cast<u64>(block.shadow);
+    map_step("write permission", block.guest_start,
+             [&] { return svcSetProcessMemoryPermission(self, shadow, block.size, Perm_Rw); });
+    map_step("block view", block.guest_start, [&] { return svcMapProcessMemory(at, self, shadow, block.size); });
+    for (Mirror& m : mirrors) {
+        if (m.block_start != block.guest_start) continue;
+        uint8_t* view = arena.base + m.guest_start;
+        map_step("mirror", m.guest_start, [&] { return svcMapProcessMemory(view, self, shadow + m.offset, m.size); });
+        m.mapped = true;
+        check_mirror(at, m);
+        std::printf("[nx_memory] mirror 0x%llX of 0x%llX + 0x%zX, a load from another page %.1f ns\n",
+                    (unsigned long long)m.guest_start, (unsigned long long)block.guest_start, m.offset,
+                    rex_nx_page_chase(view));
+    }
+}
+
 bool map_block(Block& block) {
     uint8_t* at = arena.base + block.guest_start;
     void* backing = nullptr;
@@ -103,25 +191,24 @@ bool map_block(Block& block) {
     if (!backing) {
         std::printf("[nx_memory] no RAM for the 0x%llX block (%zu MB)\n", (unsigned long long)block.guest_start,
                     block.size >> 20);
-        print_heap_state("at the failure");
-        // The SDK's failure path tears the presenter down from this thread and crashes in free();
-        // a readable log line and a clean exit are worth more than a crash report (console 0.63).
-        std::printf("[nx] fatal: not enough RAM for the guest memory; exiting\n");
-        std::fflush(stdout);
-        fsync(fileno(stdout));
-        svcExitProcess();
+        give_up("not enough RAM for the guest memory");
     }
-    Result rc = svcCreateCodeMemory(&block.handle, backing, block.size);
-    if (R_FAILED(rc)) {
-        std::printf("[nx_memory] svcCreateCodeMemory(0x%llX, %zu MB) failed: 0x%X\n",
-                    (unsigned long long)block.guest_start, block.size >> 20, rc);
-        return false;
-    }
-    rc = svcControlCodeMemory(block.handle, CodeMapOperation_MapOwner, at, block.size, Perm_Rw);
-    if (R_FAILED(rc)) {
-        std::printf("[nx_memory] MapOwner(0x%llX -> %p, %zu MB) failed: 0x%X\n", (unsigned long long)block.guest_start,
-                    at, block.size >> 20, rc);
-        return false;
+    if (block.guest_start >= 0x80000000ull) {
+        block.backing = static_cast<uint8_t*>(backing);
+        map_mirrored_block(block, at);
+    } else {
+        Result rc = svcCreateCodeMemory(&block.handle, backing, block.size);
+        if (R_FAILED(rc)) {
+            std::printf("[nx_memory] svcCreateCodeMemory(0x%llX, %zu MB) failed: 0x%X\n",
+                        (unsigned long long)block.guest_start, block.size >> 20, rc);
+            return false;
+        }
+        rc = svcControlCodeMemory(block.handle, CodeMapOperation_MapOwner, at, block.size, Perm_Rw);
+        if (R_FAILED(rc)) {
+            std::printf("[nx_memory] MapOwner(0x%llX -> %p, %zu MB) failed: 0x%X\n",
+                        (unsigned long long)block.guest_start, at, block.size >> 20, rc);
+            return false;
+        }
     }
     const double far_ns = rex_nx_page_chase(at);
     // The owner view does not show the source's contents (the probe): zero it here.
@@ -314,8 +401,8 @@ void* MapFileView(FileMappingHandle handle, void* base_address, size_t length, P
         }
         return at;
     }
-    // A view with no block of its own: an alias folded onto another block (0x90000000, 0xC0000000,
-    // 0xE0000000, the raw physical view). The address is valid for arithmetic only.
+    // A view with no block of its own: a mirror, mapped with its block, or the raw physical view
+    // (that address is valid for arithmetic only).
     return at;
 }
 
@@ -346,12 +433,7 @@ extern "C" void rex_nx_reserve_pool(void) {
     }
     if (pool == nullptr) {
         std::printf("[nx_memory] no RAM for the arena pool (%zu MB)\n", total >> 20);
-        print_heap_state("at the failure");
-        std::printf("[nx] fatal: not enough RAM for the guest memory (start with title takeover: hold R on a "
-                    "game); exiting\n");
-        std::fflush(stdout);
-        fsync(fileno(stdout));
-        svcExitProcess();
+        give_up("not enough RAM for the guest memory (start with title takeover: hold R on a game)");
     }
     pool_size = total;
     std::printf("[nx_memory] arena pool: %zu MB at %p (heap end moved down to %p)\n", total >> 20,
@@ -366,18 +448,32 @@ extern "C" void rex_nx_reserve_pool(void) {
 }
 
 // On the way back to hbloader (rex_nx_quick_exit, the other threads paused): the blocks give the heap pages behind
-// them back, as hbloader hands the same heap to the next NRO. Returns the blocks released.
+// them back, as hbloader hands the same heap to the next NRO. Returns the blocks that still hold theirs: with one of
+// those the next NRO would crash on its heap, so the caller may return to hbloader only on 0.
 extern "C" unsigned rex_nx_release_memory(void) {
     using namespace rex::memory;
-    unsigned released = 0;
+    unsigned held = 0;
+    const Handle self = envGetOwnProcessHandle();
     for (Block& block : blocks) {
-        if (block.handle == INVALID_HANDLE) continue;
-        if (block.mapped &&
-            R_FAILED(svcControlCodeMemory(block.handle, CodeMapOperation_UnmapOwner, arena.base + block.guest_start, block.size, 0)))
-            continue;
-        if (R_SUCCEEDED(svcCloseHandle(block.handle))) released++;
+        bool gone = true;
+        if (block.mapped && block.shadow != nullptr) {  // the views first, then the code alias
+            const u64 shadow = reinterpret_cast<u64>(block.shadow);
+            gone = R_SUCCEEDED(svcUnmapProcessMemory(arena.base + block.guest_start, self, shadow, block.size));
+            for (Mirror& m : mirrors)
+                if (m.mapped && m.block_start == block.guest_start &&
+                    R_FAILED(svcUnmapProcessMemory(arena.base + m.guest_start, self, shadow + m.offset, m.size)))
+                    gone = false;
+            gone = gone &&
+                   R_SUCCEEDED(svcUnmapProcessCodeMemory(self, shadow, reinterpret_cast<u64>(block.backing), block.size));
+        }
+        if (block.handle != INVALID_HANDLE) {
+            gone = !block.mapped || R_SUCCEEDED(svcControlCodeMemory(block.handle, CodeMapOperation_UnmapOwner,
+                                                                     arena.base + block.guest_start, block.size, 0));
+            gone = gone && R_SUCCEEDED(svcCloseHandle(block.handle));
+        }
+        if (!gone) held++;
     }
-    return released;
+    return held;
 }
 
 // The host address of guest physical memory (the 0xA0000000 block), or null before it is mapped.

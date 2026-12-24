@@ -63,11 +63,11 @@ edit('src/audio/audio_system.cpp', [
      '#else' + NL + '#include <SDL3/SDL_timer.h>' + NL + '#endif' + NL),
 ])
 
-# Guest addresses without a table load in front of every access (0.118). sdk-edits.py folds the 0xC0/0xE0/0x90/0x7F
-# views with rex_nx_offsets.v[a >> 24], so each guest load waited for one more load (about 7 more cycles on the
-# Cortex-A57, in every pointer chase) and each store did the same plus the dirty-page test. Now a predicted branch on
-# the top four address bits skips both for the common ranges, and an access through r1 (the guest stack,
-# 0x70000000-0x7EFFFFFF: never folded, never marked) skips the branch too. Same results for every address.
+# Guest addresses without a test (0.134). The 0x7F, 0x90, 0xC0 and 0xE0 views are real mirrors of their blocks
+# (switch/host/memory_nx.cpp), so a load or a store goes to base + guest address. Loads and stores must agree on that: the
+# loads are not volatile, and one guest address at two host addresses could give GCC a reason to keep an old value. A
+# store into physical memory (0xA0000000 and up) also marks its page for the GPU; through r1 (the guest stack,
+# 0x70000000-0x7EFFFFFF) it never does. Up to 0.133 a branch on the top address bits stood in front of every access.
 # Guest loads without `volatile` (0.129): GCC may keep a value in a register and fold the address into the load. A guest
 # loop that polls memory then needs REX_LOOP_BARRIER() at its header (switch/build.sh runs the base's
 # tools/loop_barriers.py on the generated code; the marker line below tells that tool the macro is here). Stores stay
@@ -86,30 +86,32 @@ static_assert(REX_NX_STACK("ctx.r1.u32") && REX_NX_STACK("ctx.r1.u32 + -16") && 
 #define REX_NX_FRAME(x, y) ((x)[0] == 'e' && (x)[1] == 'a' && (x)[2] == 0 && (y)[0] == 'c' && (y)[4] == 'r' && \\
                             (y)[5] == '1' && (y)[6] == '.' && (y)[10] == 0)
 static_assert(REX_NX_FRAME("ea", "ctx.r1.u32") && !REX_NX_FRAME("ea", "ctx.r11.u32") && !REX_NX_FRAME("ea", "ctx.r10.u32"));
-// Top nibbles that may fold: 7 (only 0x7F...), 9, C-F. A store also takes the slow way for A and B (dirty pages).
-static inline __attribute__((always_inline)) u8* rex_nx_addr(u8* base, u32 a, bool stack) {
-  if (!stack && __builtin_expect((0xF280u >> (a >> 28)) & 1u, 0)) return base + a + rex_nx_host_offset(a);
-  return base + a;
+// The 4 KB page of physical memory behind a guest address from 0xA0000000 up.
+static constexpr u32 rex_nx_page(u32 a) { return ((a >> 12) + (a >= 0xE0000000u)) & 0x1FFFFu; }
+static inline __attribute__((always_inline)) void rex_nx_mark_store(u32 a, bool stack) {
+  if (!stack && __builtin_expect(a >= 0xA0000000u, 0)) {
+    const u32 page = rex_nx_page(a);
+    rex_nx_dirty[page] = 1;
+    rex_nx_dirty_coarse[page >> 8] = 1;
+  }
 }
 static inline __attribute__((always_inline)) u8* rex_nx_store_addr(u8* base, u32 a, bool stack) {
-  if (!stack && __builtin_expect((0xFE80u >> (a >> 28)) & 1u, 0)) {
-    rex_nx_mark(a);
-    return base + a + rex_nx_host_offset(a);
-  }
+  rex_nx_mark_store(a, stack);
   return base + a;
 }
 template <typename T>
 static inline __attribute__((always_inline)) void rex_nx_store(u8* base, u32 a, T v, bool stack) {
-  if (!stack && __builtin_expect((0xFE80u >> (a >> 28)) & 1u, 0)) {
-    *(volatile T*)(base + a + rex_nx_host_offset(a)) = v;
-    rex_nx_mark(a);
-    return;
-  }
   *(volatile T*)(base + a) = v;
+  rex_nx_mark_store(a, stack);
 }
-static_assert([] {  // the nibble masks agree with the fold table
-  for (u32 i = 0; i < 256; i++)
-    if (rex_nx_offsets.v[i] && !((0xF280u >> (i >> 4)) & 1u)) return false;
+static_assert([] {  // the same page as the host code's fold table, and no other view of physical memory is missed
+  for (u32 i = 0; i < 256; i++) {
+    const u32 a = (i << 24) + 0x123456u, f = a + (u32)rex_nx_offsets.v[i];
+    if (a >= 0xA0000000u && rex_nx_page(a) != (f - 0xA0000000u) >> 12) return false;
+    // 0x7F000000 is not marked: this game keeps only D3D's locked L2 cache there (KeLockL2), and the GPU would look for
+    // that at physical 0x1F000000, not at the block's start where the view points.
+    if (a < 0xA0000000u && f >= 0xA0000000u && i != 0x7F) return false;
+  }
   return true;
 }());
 // sa2-nx optimised codegen: loop barrier (tools/loop_barriers.py)
@@ -120,6 +122,7 @@ static_assert([] {  // the nibble masks agree with the fold table
 #define REX_GUEST_VOLATILE
 #define REX_LOOP_BARRIER() __asm__ __volatile__("" : "+m"(*(uint8_t (*)[0x100000000ull])base))
 #endif
+#undef REX_PHYS_HOST_OFFSET
 #undef REX_RAW_ADDR
 #undef REX_RAW_STORE_ADDR
 #undef REX_LOAD_U8
@@ -130,13 +133,13 @@ static_assert([] {  // the nibble masks agree with the fold table
 #undef REX_STORE_U16
 #undef REX_STORE_U32
 #undef REX_STORE_U64
-#define REX_RAW_ADDR(x) rex_nx_addr(base, (u32)(x), REX_NX_STACK(#x))
+#define REX_PHYS_HOST_OFFSET(addr) 0u
+#define REX_RAW_ADDR(x) (base + (u32)(x))
 #define REX_RAW_STORE_ADDR(x) rex_nx_store_addr(base, (u32)(x), REX_NX_STACK(#x))
-#define REX_LOAD_U8(x) (*(REX_GUEST_VOLATILE u8*)REX_RAW_ADDR_S(x, #x))
-#define REX_LOAD_U16(x) __builtin_bswap16(*(REX_GUEST_VOLATILE u16*)REX_RAW_ADDR_S(x, #x))
-#define REX_LOAD_U32(x) __builtin_bswap32(*(REX_GUEST_VOLATILE u32*)REX_RAW_ADDR_S(x, #x))
-#define REX_LOAD_U64(x) __builtin_bswap64(*(REX_GUEST_VOLATILE u64*)REX_RAW_ADDR_S(x, #x))
-#define REX_RAW_ADDR_S(x, s) rex_nx_addr(base, (u32)(x), REX_NX_STACK(s))
+#define REX_LOAD_U8(x) (*(REX_GUEST_VOLATILE u8*)REX_RAW_ADDR(x))
+#define REX_LOAD_U16(x) __builtin_bswap16(*(REX_GUEST_VOLATILE u16*)REX_RAW_ADDR(x))
+#define REX_LOAD_U32(x) __builtin_bswap32(*(REX_GUEST_VOLATILE u32*)REX_RAW_ADDR(x))
+#define REX_LOAD_U64(x) __builtin_bswap64(*(REX_GUEST_VOLATILE u64*)REX_RAW_ADDR(x))
 #define REX_STORE_U8(x, y) rex_nx_store<u8>(base, (u32)(x), (y), REX_NX_STACK(#x))
 #define REX_STORE_U16(x, y) rex_nx_store<u16>(base, (u32)(x), __builtin_bswap16(y), REX_NX_STACK(#x))
 #define REX_STORE_U32(x, y) rex_nx_store<u32>(base, (u32)(x), __builtin_bswap32(y), REX_NX_STACK(#x) || REX_NX_FRAME(#x, #y))

@@ -1084,7 +1084,7 @@ extern "C" [[noreturn]] void rex_nx_quick_exit(const char* why, bool to_menu) {
     }
     if (exit_claimed.exchange(true))
         for (;;) svcSleepThread(INT64_MAX);  // another thread is on its way out
-    const bool to_loader = to_menu && loader_return && threadGetSelf() == main_thread && !nx_threads_full;
+    bool to_loader = to_menu && loader_return && threadGetSelf() == main_thread && !nx_threads_full;
     std::printf("[nx] exit: %s: the other threads are paused, then libnx's exit to %s\n", why,
                 to_loader ? "hbloader (hbmenu)" : "the HOME menu");
     userAppExit();
@@ -1110,8 +1110,12 @@ extern "C" [[noreturn]] void rex_nx_quick_exit(const char* why, bool to_menu) {
     }
     mutexUnlock(&nx_threads_lock);
     std::printf("[nx] exit: %u threads paused, %u not\n", paused, failed);
-    if (to_loader)
-        std::printf("[nx] exit: %u thread stacks and %u guest memory blocks released\n", stacks, rex_nx_release_memory());
+    if (to_loader) {
+        const unsigned held = rex_nx_release_memory();
+        std::printf("[nx] exit: %u thread stacks released, %u guest memory blocks still held%s\n", stacks, held,
+                    held ? ": to the HOME menu instead" : "");
+        to_loader = held == 0;
+    }
     std::fflush(stdout);
     fsync(fileno(stdout));
     const AppletType type = appletGetAppletType();
