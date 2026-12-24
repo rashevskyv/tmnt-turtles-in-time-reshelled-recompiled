@@ -713,7 +713,10 @@ void open_log() {
     // One log per build (TMNT_BUILD_ID = version + build time, switch/build.sh): two builds of one commit do not
     // write over each other's log.
     std::snprintf(path, sizeof(path), "%s/tmnt_log_" TMNT_BUILD_ID ".txt", kDataDir);
-    if (std::freopen(path, "w", stdout) == nullptr) {
+    // A new start appends (up to 4 MB): on 2026-12-24 a second short start wiped the log of the level run before it.
+    struct stat st{};
+    const bool append = stat(path, &st) == 0 && st.st_size < (4 << 20);
+    if (std::freopen(path, append ? "a" : "w", stdout) == nullptr) {
         return;
     }
     // Buffered on the card (each flush costs); line-buffered in no-GPU runs (Eden, a host file), so
