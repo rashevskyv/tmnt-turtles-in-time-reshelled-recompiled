@@ -24,7 +24,7 @@ constexpr uint16_t kUp = 0x0001, kDown = 0x0002, kLeft = 0x0004, kRight = 0x0008
                    kLS = 0x0040, kRS = 0x0080, kA = 0x1000, kB = 0x2000;
 constexpr uint16_t kChord = kLS | kRS;  // L3+R3 opens and closes the menu (minus = the 360's BACK opens the game's own menu)
 
-std::atomic<int> g_fps_mode{1}, g_rumble{1}, g_volume{10}, g_fps_counter{1}, g_skip_intro{0}, g_language{0};  // release defaults: 30 fps (a frame drawn per 33.3 ms, the game at full speed), fps counter on; volume in steps of 10
+std::atomic<int> g_fps_mode{1}, g_rumble{1}, g_volume{10}, g_fps_counter{1}, g_skip_intro{0}, g_language{0}, g_res540{0};  // release defaults: 30 fps (a frame drawn per 33.3 ms, the game at full speed), fps counter on; volume in steps of 10
 std::atomic<int> g_record{0};  // 1 = the backend records the shown frames for 5 s (frame_recorder.cpp, the file record_now), then sets 0
 
 struct Item {
@@ -35,6 +35,7 @@ struct Item {
 };
 Item kItems[] = {
     {"FRAME RATE", &g_fps_mode, 2, {"60", "30"}},
+    {"RESOLUTION *", &g_res540, 2, {"720P", "540P"}},  // rex_nx_setting_res540
     {"RUMBLE", &g_rumble, 2, {"OFF", "ON"}},
     {"VOLUME", &g_volume, 11, {"0", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100"}},
     {"FPS COUNTER", &g_fps_counter, 2, {"OFF", "ON"}},
@@ -67,6 +68,7 @@ void Load() {
       if (!std::strcmp(line, "fps_counter")) g_fps_counter = v ? 1 : 0;
       // button_icons (0.102-0.111) and button_icons2 are skipped and not written back: the glyph swap is off (nx_glyphs.cpp)
       if (!std::strcmp(line, "skip_intro")) g_skip_intro = v ? 1 : 0;
+      if (!std::strcmp(line, "resolution")) g_res540 = v == 540 ? 1 : 0;
       if (!std::strcmp(line, "language")) g_language = v < 0 || v > 5 ? 0 : v;
     }
     std::fclose(fp);
@@ -92,9 +94,9 @@ void Save() {
     std::printf("[nx] settings: cannot write %s\n", kSettingsPath);
     return;
   }
-  std::fprintf(fp, "fps=%d\nrumble=%d\nvolume=%d\nfps_counter=%d\nskip_intro=%d\nlanguage=%d\n",
+  std::fprintf(fp, "fps=%d\nrumble=%d\nvolume=%d\nfps_counter=%d\nskip_intro=%d\nlanguage=%d\nresolution=%d\n",
                g_fps_mode.load(), g_rumble.load(),
-               g_volume.load() * 10, g_fps_counter.load(), g_skip_intro.load(), g_language.load());
+               g_volume.load() * 10, g_fps_counter.load(), g_skip_intro.load(), g_language.load(), g_res540.load() ? 540 : 720);
   std::fclose(fp);
   std::printf("[nx] settings: saved fps %d rumble %d volume %d fps_counter %d\n", g_fps_mode.load(), g_rumble.load(),
               g_volume.load() * 10, g_fps_counter.load());
@@ -216,6 +218,11 @@ extern "C" int rex_nx_setting_language(void) {
   std::lock_guard<std::mutex> lock(g_mutex);
   if (!g_loaded) Load();
   return g_language.load();
+}
+extern "C" int rex_nx_setting_res540(void) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (!g_loaded) Load();
+  return g_res540.load();
 }
 extern "C" int rex_nx_debug_record(void) { return g_record.load(); }
 extern "C" void rex_nx_debug_record_set(int on) { g_record.store(on); }

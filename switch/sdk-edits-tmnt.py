@@ -71,8 +71,12 @@ edit('src/audio/audio_system.cpp', [
 # The block only redefines the macros: sdk-edits.py's own text must stay, or its next run can not find its anchors.
 edit('resources/templates/codegen/pch_h.inja', [
     ('#define REX_MEMORY_SIZE 0x100000000ull' + NL, '''#if defined(__SWITCH__)
-// "ctx.r1.u32 + 80": the macro argument's text tells a stack access at compile time.
-#define REX_NX_STACK(s) ((s)[0] == 'c' && (s)[3] == '.' && (s)[4] == 'r' && (s)[5] == '1' && (s)[6] == '.')
+// "ctx.r1.u32 + 80": the macro argument's text tells a stack access at compile time. With an index register
+// ("ctx.r1.u32 + ctx.r11.u32", 4 places) the sum can be anywhere: not a stack access.
+#define REX_NX_STACK(s) ((s)[0] == 'c' && (s)[3] == '.' && (s)[4] == 'r' && (s)[5] == '1' && (s)[6] == '.' && \\
+                         !((s)[10] == ' ' && (s)[13] == 'c'))
+static_assert(REX_NX_STACK("ctx.r1.u32") && REX_NX_STACK("ctx.r1.u32 + -16") && !REX_NX_STACK("ctx.r11.u32 + 8") &&
+              !REX_NX_STACK("ctx.r1.u32 + ctx.r11.u32"));
 // Top nibbles that may fold: 7 (only 0x7F...), 9, C-F. A store also takes the slow way for A and B (dirty pages).
 static inline __attribute__((always_inline)) u8* rex_nx_addr(u8* base, u32 a, bool stack) {
   if (!stack && __builtin_expect((0xF280u >> (a >> 28)) & 1u, 0)) return base + a + rex_nx_host_offset(a);

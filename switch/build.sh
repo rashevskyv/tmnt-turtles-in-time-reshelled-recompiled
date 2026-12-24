@@ -15,6 +15,9 @@ SDK=${REXSDK_DIR:-$ROOT/rexglue-sdk}
 NVK_SDK=${NVK_SDK:-/root/cbfd/nvk-sdk-real}
 GIT_DIR=${TMNT_GIT_DIR:-$(cd "$(dirname "$0")/.." && pwd)}
 export DEVKITPRO=${DEVKITPRO:-/opt/devkitpro}
+# No Windows folders in PATH: CMake derives its library search from it, and each lookup under /mnt goes over 9p
+# (2026-12-24: 5 minutes for one configure on a busy PC).
+PATH=$(printf %s "$PATH" | tr : '\n' | awk '!/^\/mnt\//' | paste -sd:)
 export PATH=$DEVKITPRO/tools/bin:$DEVKITPRO/devkitA64/bin:$PATH
 # TMNT_LTO=ON: link-time optimisation (switch/switch.cmake TMNT_SWITCH_LTO), in its own build folder; the log's name
 # ends in "-lto". The last four builds keep their ELF in $ROOT/elf (addr2line for the PC sampler and crash reports).

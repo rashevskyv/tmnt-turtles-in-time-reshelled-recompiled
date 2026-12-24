@@ -74,6 +74,7 @@ volatile unsigned rex_nx_kick_max = 0;
 extern "C" void rex_nx_waited_add(unsigned long long) {}
 extern "C" int rex_nx_setting_fps_mode(void) { return 0; }  // no menu on the Linux test host
 extern "C" int rex_nx_setting_fps_counter(void) { return 1; }
+extern "C" int rex_nx_setting_res540(void) { return std::getenv("TMNT_RES540") != nullptr; }
 extern "C" int rex_nx_debug_record(void) { return 0; }
 extern "C" void rex_nx_debug_record_set(int) {}
 extern "C" int rex_nx_menu_overlay(NxOverlay* out, const char*, int, int) { std::memset(out, 0, sizeof(*out)); return 0; }
@@ -202,7 +203,20 @@ struct HostImage {
   DkImage image{};
   DkImageLayout layout{};
   DkImageFormat format = DkImageFormat_RGBA8_Unorm;
-  uint32_t width = 0, height = 0;
+  uint32_t width = 0, height = 0;  // in guest pixels, also when `scaled`
+  // RESOLUTION 540P: the host image has 3/4 of the pixels on each axis (TargetImage). Only the host's own rectangles
+  // (viewport, scissor, copy) go through these; the guest's sizes, addresses and normalized coordinates stay.
+  bool scaled = false;
+  uint32_t PxDown(uint32_t v) const { return scaled ? v * 3 / 4 : v; }
+  uint32_t PxUp(uint32_t v) const { return scaled ? (v * 3 + 3) / 4 : v; }
+  DkScissor PxScissor(const DkScissor& s) const {
+    if (!s.width || !s.height) return {PxDown(s.x), PxDown(s.y), 0, 0};
+    return {PxDown(s.x), PxDown(s.y), PxUp(s.x + s.width) - PxDown(s.x), PxUp(s.y + s.height) - PxDown(s.y)};
+  }
+  DkImageRect PxRect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) const {
+    const DkScissor s = PxScissor({x, y, w, h});
+    return {s.x, s.y, 0, s.width, s.height, 1};
+  }
   bool is_depth = false;
   uint32_t flags = 0;         // gh: the layout flags (a recycled image must match)
   bool from_resolve = false;  // host-native channels: the fetch swizzle is not applied
@@ -579,6 +593,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
     if (no_variants_) Log("dk_no_variants: every draw binds the full pixel shader");
     color_comp_ = access((debug_dir + "dk_no_color_comp").c_str(), F_OK) != 0;
     Log("colour targets: hardware compression %s (file dk_no_color_comp)", color_comp_ ? "on" : "off");
+    res540_ = rex_nx_setting_res540() != 0;
+    Log("screen-sized targets: %s", res540_ ? "960x540 (menu RESOLUTION 540P)" : "1280x720");
     no_stencil_ = access((debug_dir + "dk_no_stencil").c_str(), F_OK) == 0;
     if (no_stencil_) Log("dk_no_stencil: stencil off, stencil-only draws skipped, clears write stencil 0 (the backend before the stencil)");
     dump_images_ = access((debug_dir + "dk_dump").c_str(), F_OK) == 0;  // readback dumps stall the GPU: debug only
@@ -1019,14 +1035,17 @@ class Deko3dCommandProcessor : public CommandProcessor {
     // (the first Eden picture was upside down without it).
     draw_util::ViewportInfo vi;
     draw_util::GetHostViewportInfo(regs, 1, 1, true, target_w, target_h, false, dc, false, false, false, vi);
-    DkViewport vp{float(vi.xy_offset[0]), float(vi.xy_offset[1]), float(vi.xy_extent[0]), float(vi.xy_extent[1]), vi.z_min, vi.z_max};
+    const HostImage& target = color ? *color : *depth;
+    const float px = target.scaled ? 0.75f : 1.0f;
+    DkViewport vp{float(vi.xy_offset[0]) * px, float(vi.xy_offset[1]) * px, float(vi.xy_extent[0]) * px, float(vi.xy_extent[1]) * px, vi.z_min, vi.z_max};
     dkCmdBufSetViewports(cmd, 0, &vp, 1);
     draw_util::Scissor sc;
     draw_util::GetScissor(regs, sc, true);
     DkScissor scissor{sc.offset[0], sc.offset[1], sc.extent[0], sc.extent[1]};
     if (scissor.x + scissor.width > target_w) scissor.width = scissor.x < target_w ? target_w - scissor.x : 0;
     if (scissor.y + scissor.height > target_h) scissor.height = scissor.y < target_h ? target_h - scissor.y : 0;
-    dkCmdBufSetScissors(cmd, 0, &scissor, 1);
+    const DkScissor px_scissor = target.PxScissor(scissor);
+    dkCmdBufSetScissors(cmd, 0, &px_scissor, 1);
 
     // Fixed-function state.
     auto su = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
@@ -1496,18 +1515,18 @@ class Deko3dCommandProcessor : public CommandProcessor {
       auto queue_dump = [&](const char* what, HostImage* img) {
         if (!img) return;
         const bool is16 = img->format == DkImageFormat_BGR5A1_Unorm || img->format == DkImageFormat_R16_Unorm || img->format == DkImageFormat_BGR565_Unorm;
-        uint32_t bytes = img->width * img->height * (is16 ? 2 : 4);
+        const DkImageRect r = img->PxRect(0, 0, img->width, img->height);
+        uint32_t bytes = r.width * r.height * (is16 ? 2 : 4);
         uint32_t off = f.staging.Alloc(bytes, 0x1000);
         if (off == UINT32_MAX) return;
         DkImageView v;
         dkImageViewDefaults(&v, &img->image);
-        DkImageRect r{0, 0, 0, img->width, img->height, 1};
         DkCopyBuf cb{f.staging.gpu + off, 0, 0};
         dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
         dkCmdBufCopyImageToBuffer(cmd, &v, &r, &cb, 0);
         char name[96];
         const char* tag = img->format == DkImageFormat_BGR5A1_Unorm ? " [1555]" : img->format == DkImageFormat_R16_Unorm ? " [r16]" : img->format == DkImageFormat_BGR565_Unorm ? " [565]" : img->format == DkImageFormat_R32_Float ? " [r32f]" : "";
-        std::snprintf(name, sizeof(name), "%s%s %ux%u", what, tag, img->width, img->height);
+        std::snprintf(name, sizeof(name), "%s%s %ux%u", what, tag, r.width, r.height);
         dumps.emplace_back(name, off);
       };
       queue_dump("front", front);
@@ -1871,7 +1890,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
     const float fixed = fl(0x82BE2DB0), step = in_game ? fl(game + 0x28D40) : 0;
     const uint32_t cap = in_game ? u(game + 0x28D48) : 0;
     const bool real = fixed == 0 && in_game && (step <= 0 || step * cap >= 0.0333f);
-    if (real != real_time_ || fixed != clock_fixed_ || step != clock_step_ || cap != clock_cap_) {
+    const auto bits = [](float v) { return std::bit_cast<uint32_t>(v); };  // a NaN is not a new value each swap
+    if (real != real_time_ || bits(fixed) != bits(clock_fixed_) || bits(step) != bits(clock_step_) || cap != clock_cap_) {
       std::printf("[nx] guest clock from swap #%u: %s (fixed %.4f s, step %.4f s, at most %u steps; frame time %.4f s)\n", swaps_,
                   real ? "real time" : "counts frames", fixed, step, cap, fl(0x82BE2DAC));
       real_time_ = real;
@@ -1885,8 +1905,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
 
   // The frame-rate mode (the settings menu, nx_menu.cpp; read at start and every 60 swaps, so it switches during a run).
   // "60" = every frame the GPU has a slot for, "30" = one per 33.3 ms (NextFrame): the guest keeps 60 frames a second in
-  // both, or runs 30 in "30" when its clock is the real time (ReadGuestClock). When it counts frames, a 30 Hz present or 30 Hz vblanks (Castlevania's "30", console 0.50)
-  // ran it at half speed.
+  // both, or runs 30 in "30" when its clock is the real time (ReadGuestClock). When it counts frames, a 30 Hz present
+  // or 30 Hz vblanks (Castlevania's "30", console 0.50) ran it at half speed.
   void ReadFpsMode() {
     if (!debug_dir_.empty() && unlink((debug_dir_ + "record_now").c_str()) == 0) rex_nx_debug_record_set(1);
     const bool skip = rex_nx_setting_fps_mode() == 1;
@@ -2283,13 +2303,14 @@ class Deko3dCommandProcessor : public CommandProcessor {
     }
   }
 
-  HostImage* CreateImage(uint32_t width, uint32_t height, DkImageFormat format, uint32_t flags, bool is_depth) {
+  HostImage* CreateImage(uint32_t width, uint32_t height, DkImageFormat format, uint32_t flags, bool is_depth, bool scaled = false) {
     // Block-compressed formats cannot be render targets: deko3dd rejects the layout (dk_image.cpp:353 "specified
     // format does not support DkImageFlags_UsageRender", Eden 0.68); the release library built it anyway.
     if (BlockCompressed(format)) flags &= ~uint32_t(DkImageFlags_UsageRender);
     for (size_t i = 0; i < free_images_.size(); i++) {
       HostImage* r = free_images_[i];
-      if (r->width == width && r->height == height && r->format == format && r->flags == flags && r->is_depth == is_depth) {
+      if (r->width == width && r->height == height && r->format == format && r->flags == flags && r->is_depth == is_depth &&
+          r->scaled == scaled) {
         free_images_.erase(free_images_.begin() + i);
         r->from_resolve = false;
         r->rb_swapped = false;
@@ -2305,12 +2326,13 @@ class Deko3dCommandProcessor : public CommandProcessor {
     }
     auto* img = new HostImage();
     img->flags = flags;
+    img->scaled = scaled;
     DkImageLayoutMaker lm;
     dkImageLayoutMakerDefaults(&lm, device_);
     lm.flags = flags;
     lm.format = format;
-    lm.dimensions[0] = width;
-    lm.dimensions[1] = height;
+    lm.dimensions[0] = img->PxUp(width);
+    lm.dimensions[1] = img->PxUp(height);
     lm.dimensions[2] = 1;
     dkImageLayoutInitialize(&img->layout, &lm);
     uint64_t size = dkImageLayoutGetSize(&img->layout);
@@ -2336,7 +2358,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
   void ClearNewImage(HostImage* img) {
     if (!img || !frames_[frame_].cmdbuf || BlockCompressed(img->format)) return;
     DkCmdBuf cmd = frames_[frame_].cmdbuf;
-    DkScissor sc{0, 0, img->width, img->height};
+    const DkScissor sc = img->PxScissor({0, 0, img->width, img->height});
     if (img->is_depth) {
       BindTargets(cmd, nullptr, img);
       dkCmdBufSetScissors(cmd, 0, &sc, 1);
@@ -2372,14 +2394,14 @@ class Deko3dCommandProcessor : public CommandProcessor {
     // file sdmc:/switch/tmnt/dk_no_color_comp turns it off for an A/B.
     HostImage* img = CreateImage(pitch, rows, format,
                                  is_depth || color_comp_ ? DkImageFlags_UsageRender | DkImageFlags_HwCompression : DkImageFlags_UsageRender,
-                                 is_depth);
+                                 is_depth, res540_ && pitch == 1280);  // the screen-sized targets; what is resolved from them follows (GuestImage)
     if (!img) return nullptr;
     img->edram_base = edram_base;
     img->edram_pitch = pitch;
     targets_.emplace(key, img);
     ClearNewImage(img);
     Log("%s target: EDRAM base %u pitch %u -> %ux%u image (%u MB in images)", is_depth ? "depth" : "color", edram_base, pitch,
-        img->width, img->height, images_.used >> 20);
+        img->PxUp(img->width), img->PxUp(img->height), images_.used >> 20);
     return img;
   }
 
@@ -2400,10 +2422,10 @@ class Deko3dCommandProcessor : public CommandProcessor {
     }
     for (uint32_t i = 0; i < count; i++) {
       if (colors[i]) continue;
-      uint64_t key = (uint64_t(size_ref->width) << 32) | (uint64_t(size_ref->height) << 2) | i;
+      uint64_t key = (uint64_t(size_ref->width) << 32) | (uint64_t(size_ref->height) << 3) | (size_ref->scaled ? 4 : 0) | i;
       auto it = dummy_targets_.find(key);
       if (it == dummy_targets_.end()) {
-        HostImage* dummy = CreateImage(size_ref->width, size_ref->height, DkImageFormat_RGBA8_Unorm, DkImageFlags_UsageRender, false);
+        HostImage* dummy = CreateImage(size_ref->width, size_ref->height, DkImageFormat_RGBA8_Unorm, DkImageFlags_UsageRender, false, size_ref->scaled);
         if (!dummy) return false;
         it = dummy_targets_.emplace(key, dummy).first;
       }
@@ -2442,7 +2464,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
       auto it = guest_images_.find(uint32_t(child_base));
       if (it == guest_images_.end()) break;
       HostImage& child = *it->second;
-      if (!child.depth_resolve || child.width != parent.width || !child.resolve_height ||
+      if (!child.depth_resolve || child.width != parent.width || child.scaled != parent.scaled || !child.resolve_height ||
           child.resolve_pitch != parent.resolve_pitch || child.height < child.resolve_height) break;
       const uint32_t rows = std::min(child.resolve_height, parent.height - row);
       // A slice older than the parent's own resolve is the previous frame's (the scene depth: the whole 720 rows
@@ -2459,8 +2481,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
       DkImageView sv, dv;
       dkImageViewDefaults(&sv, &parts[i].img->image);
       dkImageViewDefaults(&dv, &parent.image);
-      DkImageRect sr{0, 0, 0, parent.width, parts[i].rows, 1};
-      DkImageRect dr{0, parts[i].row, 0, parent.width, parts[i].rows, 1};
+      const DkImageRect sr = parent.PxRect(0, 0, parent.width, parts[i].rows);
+      const DkImageRect dr = parent.PxRect(0, parts[i].row, parent.width, parts[i].rows);
       dkCmdBufCopyImage(f.cmdbuf, &sv, &sr, &dv, &dr, 0);
     }
     dkCmdBufBarrier(f.cmdbuf, DkBarrier_Full, DkInvalidateFlags_Image);
@@ -2483,15 +2505,16 @@ class Deko3dCommandProcessor : public CommandProcessor {
     HostImage& child = *it->second;
     if (!child.from_resolve || child.resolve_frame != swaps_ || child.resolve_pitch != parent.resolve_pitch ||
         child.resolve_height != parent.height - parent.resolve_height || child.width != parent.width ||
-        child.height < child.resolve_height || child.format != parent.format || child.depth_resolve != parent.depth_resolve ||
+        child.height < child.resolve_height || child.scaled != parent.scaled || child.format != parent.format ||
+        child.depth_resolve != parent.depth_resolve ||
         child.resolve_format != parent.resolve_format ||
         child.resolve_endian != parent.resolve_endian || child.content_serial == parent.composed_child_serial ||
         MemoryChanged(child, child.guest_base, child.mem_bytes)) return;
     DkImageView sv, dv;
     dkImageViewDefaults(&sv, &child.image);
     dkImageViewDefaults(&dv, &parent.image);
-    DkImageRect sr{0, 0, 0, parent.width, child.resolve_height, 1};
-    DkImageRect dr{0, parent.resolve_height, 0, parent.width, child.resolve_height, 1};
+    const DkImageRect sr = parent.PxRect(0, 0, parent.width, child.resolve_height);
+    const DkImageRect dr = parent.PxRect(0, parent.resolve_height, parent.width, child.resolve_height);
     dkCmdBufBarrier(f.cmdbuf, DkBarrier_Full, DkInvalidateFlags_Image);
     dkCmdBufCopyImage(f.cmdbuf, &sv, &sr, &dv, &dr, 0);
     dkCmdBufBarrier(f.cmdbuf, DkBarrier_Full, DkInvalidateFlags_Image);
@@ -2508,20 +2531,22 @@ class Deko3dCommandProcessor : public CommandProcessor {
   // The image at a guest address (resolve destinations, textures). A fetch or a swap asks for the
   // exact size (a resolve created it with the aligned height: resized once, contents copied); a
   // resolve asks for a minimum size (`at_least`) and creates with the aligned size (`create_w/h`).
+  // `scaled` (0/1) is what a resolve or an upload is about to write; -1 = a fetch takes the image as it is.
   HostImage* GuestImage(Frame& f, uint32_t base, uint32_t width, uint32_t height, DkImageFormat format, bool at_least,
-                        uint32_t create_w = 0, uint32_t create_h = 0) {
+                        uint32_t create_w = 0, uint32_t create_h = 0, int scaled = -1) {
     if (!width || !height) { Log("invalid guest image %08X %ux%u", base, width, height); return nullptr; }
     auto it = guest_images_.find(base);
     if (it != guest_images_.end()) {
       HostImage* img = it->second;
-      if (img->format != format) {
+      const bool rescaled = scaled >= 0 && img->scaled != (scaled == 1);
+      if (img->format != format || rescaled) {
         // The memory was reused with another format (a texture over an old resolve destination or the
         // reverse): a new image. ponytail: the old image's pool memory is not reclaimed (bump pool);
         // a free list when the pool fills in a stage.
-        HostImage* fresh = CreateImage(std::max(width, create_w), std::max(height, create_h), format, DkImageFlags_UsageRender, false);
+        HostImage* fresh = CreateImage(std::max(width, create_w), std::max(height, create_h), format, DkImageFlags_UsageRender, false, scaled == 1);
         if (!fresh) return nullptr;
         fresh->guest_base = base;
-        if (create_w || create_h) ClearNewImage(fresh);
+        if (create_w || create_h || rescaled) ClearNewImage(fresh);
         Log("image at %08X recreated: format %u -> %u, %ux%u -> %ux%u", base, uint32_t(img->format), uint32_t(format), img->width,
             img->height, fresh->width, fresh->height);
         it->second = fresh;
@@ -2537,7 +2562,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
         width = std::max(width, img->width);
         height = std::max(height, img->height);
       }
-      HostImage* resized = CreateImage(width, height, img->format, DkImageFlags_UsageRender, false);
+      HostImage* resized = CreateImage(width, height, img->format, DkImageFlags_UsageRender, false, img->scaled);
       if (!resized) return at_least ? img : nullptr;
       if (!img->from_resolve) {
         // An uploaded texture whose memory now holds a texture of another size (the game reuses sprite memory:
@@ -2555,7 +2580,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
       DkImageView sv, dv;
       dkImageViewDefaults(&sv, &img->image);
       dkImageViewDefaults(&dv, &resized->image);
-      DkImageRect sr{0, 0, 0, cw, ch, 1}, dr{0, 0, 0, cw, ch, 1};
+      const DkImageRect sr = img->PxRect(0, 0, cw, ch), dr = sr;
       dkCmdBufBarrier(f.cmdbuf, DkBarrier_Full, DkInvalidateFlags_Image);
       dkCmdBufCopyImage(f.cmdbuf, &sv, &sr, &dv, &dr, 0);
       Checkpoint(f, "resize %08X %ux%u -> %ux%u copy %ux%u", base, img->width, img->height, resized->width, resized->height, cw, ch);
@@ -2581,7 +2606,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
       return resized;
     }
     HostImage* img = CreateImage(std::max(width, create_w), std::max(height, create_h), format,
-                                 DkImageFlags_UsageRender, false);
+                                 DkImageFlags_UsageRender, false, scaled == 1);
     if (!img) return nullptr;
     img->guest_base = base;
     guest_images_.emplace(base, img);
@@ -2664,7 +2689,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
       if (it == guest_images_.end()) return nullptr;
       HostImage* r = it->second;
       const uint32_t lw = std::max(1u, size >> level);
-      return r->from_resolve && !r->depth_resolve && r->content_serial && r->width >= lw && r->height >= lw ? r : nullptr;
+      return r->from_resolve && !r->depth_resolve && !r->scaled && r->content_serial && r->width >= lw && r->height >= lw ? r : nullptr;
     };
     HostImage* first = resolve_at(0, 0);
     DkImageFormat format;
@@ -2791,6 +2816,12 @@ class Deko3dCommandProcessor : public CommandProcessor {
     img->checked_serial = serial_;
     // Never filled, or written by the guest (or a file read) after the upload / resolve that filled it.
     if (img->content_serial && !MemoryChanged(*img, base, src.bytes)) return img;
+    if (img->scaled) {  // guest memory has the full size: a new image takes the place of the scaled resolve
+      img = GuestImage(f, base, src.width, src.height, format, false, 0, 0, 0);
+      if (!img) return nullptr;
+      img->reversed_channels = reversed;
+      img->checked_serial = serial_;
+    }
     // A failed re-upload (staging ring full) keeps the previous contents rather than unbinding the slot.
     if (!UploadTexture(f, *img, info, src, fetch.endianness)) return img->content_serial ? img : nullptr;
     if (img->content_serial) {
@@ -3246,7 +3277,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
       if (sc.x >= w || sc.y >= h) continue;
       if (sc.x + sc.width > w) sc.width = w - sc.x;
       if (sc.y + sc.height > h) sc.height = h - sc.y;
-      dkCmdBufSetScissors(cmd, 0, &sc, 1);
+      const DkScissor px = (color_img ? color_img : depth_img)->PxScissor(sc);
+      dkCmdBufSetScissors(cmd, 0, &px, 1);
       if (color_img) dkCmdBufClearColor(cmd, 0, DkColorMask_RGBA, color);
       // The stencil as the guest clear draw writes it (replace with its reference); a clear with the stencil off keeps
       // the stencil (the mask a later draw tests).
@@ -3291,7 +3323,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     if (!depth_fs_ || !present_vs_) return;
     HostImage* src = TargetImage(info.depth_edram_info.base_tiles, src_pitch, DkImageFormat_Z24S8, true);
     if (!src) return;
-    HostImage* dst = GuestImage(f, info.copy_dest_base, dx + w, dy + h, DkImageFormat_R32_Float, true);
+    HostImage* dst = GuestImage(f, info.copy_dest_base, dx + w, dy + h, DkImageFormat_R32_Float, true, 0, 0, src->scaled);
     if (!dst) return;
     dst->from_resolve = true;
     dst->rb_swapped = false;
@@ -3309,9 +3341,10 @@ class Deko3dCommandProcessor : public CommandProcessor {
     dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
     BindTargets(cmd, dst, nullptr);
     // The triangle's uv spans the viewport: the whole source image, placed so that source x,y lands on dx,dy.
-    DkViewport vp{float(dx) - float(x), float(dy) - float(y), float(src->width), float(src->height), 0.0f, 1.0f};
+    const float px = src->scaled ? 0.75f : 1.0f;
+    DkViewport vp{(float(dx) - float(x)) * px, (float(dy) - float(y)) * px, float(src->width) * px, float(src->height) * px, 0.0f, 1.0f};
     dkCmdBufSetViewports(cmd, 0, &vp, 1);
-    DkScissor sc{dx, dy, w, h};
+    const DkScissor sc = dst->PxScissor({dx, dy, w, h});
     dkCmdBufSetScissors(cmd, 0, &sc, 1);
     DkRasterizerState rs;
     dkRasterizerStateDefaults(&rs);
@@ -3380,8 +3413,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
               info.copy_dest_info.copy_dest_swap, info.copy_dest_base);
       if (info.IsClearingColor()) {
         BindTargets(cmd, src, nullptr);
-        DkScissor sc{x, y, x < src->width ? std::min(w, src->width - x) : 0,
-                     y < src->height ? std::min(h, src->height - y) : 0};
+        const DkScissor sc = src->PxScissor({x, y, x < src->width ? std::min(w, src->width - x) : 0,
+                                             y < src->height ? std::min(h, src->height - y) : 0});
         dkCmdBufSetScissors(cmd, 0, &sc, 1);
         uint32_t c = info.rb_color_clear;
         float clear[4] = {((c >> 16) & 0xFF) / 255.0f, ((c >> 8) & 0xFF) / 255.0f,
@@ -3395,7 +3428,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     (void)dest_pitch; (void)dest_height;
     uint32_t dx = info.copy_dest_coordinate_info.offset_x_div_8 * 8, dy = info.copy_dest_coordinate_info.offset_y_div_8 * 8;
     HostImage* dst = GuestImage(f, info.copy_dest_base, dx + w, dy + h,
-                                packed ? DkImageFormat_RGB10A2_Unorm : DkImageFormat_RGBA8_Unorm, true);
+                                packed ? DkImageFormat_RGB10A2_Unorm : DkImageFormat_RGBA8_Unorm, true, 0, 0, src->scaled);
     if (!dst) return true;
     dst->from_resolve = true;
     dst->depth_resolve = false;
@@ -3420,7 +3453,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
       DkImageView sv, dv;
       dkImageViewDefaults(&sv, &src->image);
       dkImageViewDefaults(&dv, &dst->image);
-      DkImageRect sr{x, y, 0, w, h, 1}, dr{dx, dy, 0, w, h, 1};
+      const DkImageRect sr = src->PxRect(x, y, w, h), dr = dst->PxRect(dx, dy, w, h);  // multiples of 8: the same size in both
       dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
       dkCmdBufCopyImage(cmd, &sv, &sr, &dv, &dr, 0);
       if (!dx && !dy && w == dest_pitch && !(w & 31)) {
@@ -3435,7 +3468,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     }
     if (info.IsClearingColor()) {
       BindTargets(cmd, src, nullptr);
-      DkScissor sc{x, y, w, h};
+      const DkScissor sc = src->PxScissor({x, y, w, h});
       dkCmdBufSetScissors(cmd, 0, &sc, 1);
       uint32_t c = info.rb_color_clear;
       float color[4] = {((c >> 16) & 0xFF) / 255.0f, ((c >> 8) & 0xFF) / 255.0f, (c & 0xFF) / 255.0f, ((c >> 24) & 0xFF) / 255.0f};
@@ -3560,6 +3593,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
   bool restore_fs_ = false;
   bool present_target_ = false;
   bool no_variants_ = false;  // the file dk_no_variants: no pixel shader variants (IssueDrawImpl)
+  bool res540_ = false;       // menu RESOLUTION 540P, read once at start (HostImage::scaled)
   bool color_comp_ = true;    // colour targets with the hardware compression (TargetImage)
   bool no_stencil_ = false;   // the file dk_no_stencil: no stencil test, stencil-only draws skipped (IssueDrawImpl)
 #ifndef TMNT_DK_GL
@@ -3602,7 +3636,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
       rex_nx_debug_record_set(0);
       return;
     }
-    if (!shown || shown->width != kRecW || shown->height != kRecH || shown->format != DkImageFormat_RGBA8_Unorm) return;
+    if (!shown || shown->scaled || shown->width != kRecW || shown->height != kRecH || shown->format != DkImageFormat_RGBA8_Unorm) return;
     DkImageView v;
     dkImageViewDefaults(&v, &shown->image);
     DkImageRect r{0, 0, 0, kRecW, kRecH, 1};
