@@ -1333,7 +1333,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     // The bound textures' sizes for the pixel shaders that read them (xenos2glsl tex_size, TexSize at binding 2) in
     // place of textureSize, a TXQ each (renut 2.32). The values are the images' own sizes, what textureSize returns.
     // A slot this draw does not bind keeps an older value: a shader reads only the slots it binds.
-    if (ps->tex_sizes) {
+    if (ps->tex_sizes || depth_restore) {  // depthrestore.frag reads it too
       float ts[64];
       std::memcpy(ts, f.last_tsize, sizeof(ts));
       for (uint32_t i = 0; i < tcount; i++) {

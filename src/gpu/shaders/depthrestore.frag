@@ -8,6 +8,9 @@
 // a whole number + 0.5 at a pixel centre (the guest's half-pixel rule): both give the same texel here.
 layout(location = 0) in vec4 i_0;
 layout(binding = 0) uniform sampler2D tf_0;
+// The guest's size of the image (1280x720), not textureSize: at 540P the host image has 3/4 of the pixels per axis and
+// the address still counts guest texels. The scene behind the first 960x540 texels failed the depth test (0.123).
+layout(std140, binding = 2) uniform TexSize { vec4 tsize[16]; };
 void main() {
-  gl_FragDepth = texture(tf_0, (floor(i_0.xy + 0.25) + 0.5) / vec2(textureSize(tf_0, 0))).r;
+  gl_FragDepth = texture(tf_0, (floor(i_0.xy + 0.25) + 0.5) / tsize[0].xy).r;
 }
