@@ -140,7 +140,7 @@ constexpr uint32_t kSamplerCount = 513;  // see SamplerIndex: min, mag, border, 
 constexpr uint32_t kCubeSampler = 512;   // cube textures: linear with linear mips (the shaders pick the level: textureLod)
 constexpr uint32_t kPresentWidth = 1280;
 constexpr uint32_t kPresentHeight = 720;
-constexpr uint32_t kEdramTiles = 2048;  // 10 MB of 5120-byte tiles (80 x 16 x 32 bit)
+constexpr uint32_t kEdramTiles = 4096;  // 5120-byte tiles (80 x 16 x 32 bit); twice the Xenos' 10 MB, see switch/host/edram_nx.cpp
 constexpr uint32_t kMaxTargetHeight = 1088;
 
 void Log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -828,7 +828,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
         for (uint32_t i = 0; i < 4; i++) {
           if (!((color_mask >> (i * 4)) & 0xF)) continue;
           auto ci = regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[i]);
-          Log("  rt%u base %u format %u mask %x", i, ci.color_base, uint32_t(ci.color_format), (color_mask >> (i * 4)) & 0xF);
+          Log("  rt%u base %u format %u mask %x", i, EdramBase(ci), uint32_t(ci.color_format), (color_mask >> (i * 4)) & 0xF);
         }
         // Its vertex layout and the first vertices (byte-swapped words as hex and as floats).
         for (const auto& vb : vs->vertex_bindings()) {
@@ -1005,19 +1005,19 @@ class Deko3dCommandProcessor : public CommandProcessor {
       for (uint32_t i = 0; i < 4; i++) {
         if (!((color_mask >> (i * 4)) & 0xF)) continue;
         auto ci = regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[i]);
-        colors[i] = TargetImage(ci.color_base, pitch, ColorTargetFormatOf(ci.color_format), false);
+        colors[i] = TargetImage(EdramBase(ci), pitch, ColorTargetFormatOf(ci.color_format), false);
         if (!colors[i]) { skipped_++; return true; }
         if (!color) color = colors[i];
       }
     }
-    HostImage* depth = (dc.z_enable || dc.stencil_enable) ? TargetImage(depth_info.depth_base, pitch, DkImageFormat_Z24S8, true) : nullptr;
+    HostImage* depth = (dc.z_enable || dc.stencil_enable) ? TargetImage(EdramBase(depth_info), pitch, DkImageFormat_Z24S8, true) : nullptr;
     if (depth_restore) {
       auto ci = regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
-      depth = TargetImage(ci.color_base, pitch, DkImageFormat_Z24S8, true);
+      depth = TargetImage(EdramBase(ci), pitch, DkImageFormat_Z24S8, true);
       char key[64];
-      std::snprintf(key, sizeof(key), "depthrestore %u %u", uint32_t(ci.color_base), pitch);
+      std::snprintf(key, sizeof(key), "depthrestore %u %u", EdramBase(ci), pitch);
       LogOnce(key, "depth restore: the depth image drawn into the depth target at EDRAM %u pitch %u (guest depth base %u)",
-              uint32_t(ci.color_base), pitch, uint32_t(depth_info.depth_base));
+              EdramBase(ci), pitch, EdramBase(depth_info));
       // The constants of the guest shaders, once per texel offset: position c240, address c241, the half swap c255.
       auto cf = [&](uint32_t reg, uint32_t k) { return regs.Get<float>(XE_GPU_REG_SHADER_CONSTANT_000_X + reg * 4 + k); };
       std::snprintf(key, sizeof(key), "depthrestore consts %g %g", cf(241, 2), cf(241, 3));
@@ -1124,7 +1124,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
             uint32_t(dc.stencilzpass), bf ? "own" : "= front", uint32_t(dc.stencilfunc_bf), back.stencilref, back.stencilmask,
             back.stencilwritemask, uint32_t(dc.stencilfail_bf), uint32_t(dc.stencilzfail_bf), uint32_t(dc.stencilzpass_bf),
             dc.z_enable, dc.z_write_enable, uint32_t(dc.zfunc), color_mask, scissor.x, scissor.y, scissor.width, scissor.height,
-            uint32_t(depth_info.depth_base), depth->width, depth->height);
+            EdramBase(depth_info), depth->width, depth->height);
       }
     }
     if (depth_restore && !no_stencil_) {
@@ -2374,6 +2374,12 @@ class Deko3dCommandProcessor : public CommandProcessor {
     Checkpoint(frames_[frame_], "clear new image guest=%08X edram=%u %ux%u depth=%u", img->guest_base, img->edram_base, img->width, img->height, img->is_depth);
   }
 
+  // The first tile of a target: 12 bits. The SDK's fields hold 11 (the Xenos wraps at 2048 tiles) and so does its resolve
+  // info, which may start some rows below the target's base.
+  static uint32_t EdramBase(reg::RB_COLOR_INFO info) { return info.value & 0xFFF; }
+  static uint32_t EdramBase(reg::RB_DEPTH_INFO info) { return info.value & 0xFFF; }
+  static uint32_t ResolveBase(uint32_t target_base, uint32_t info_base) { return target_base + ((info_base - target_base) & 0x7FF); }
+
   static uint32_t EffectivePitch(reg::RB_SURFACE_INFO surf) {
     // The XDK clears through a 4x MSAA alias at half the pitch (2x2 samples per pixel: the same
     // EDRAM bytes as the 1x surface, both axes halved).
@@ -3268,13 +3274,13 @@ class Deko3dCommandProcessor : public CommandProcessor {
       HostImage* color_img = nullptr;
       HostImage* depth_img = nullptr;
       if (mode == xenos::EdramMode::kColorDepth) {
-        color_img = TargetImage(color_info.color_base, pitch, ColorTargetFormatOf(color_info.color_format), false);
-        depth_img = TargetImage(depth_info.depth_base, pitch, DkImageFormat_Z24S8, true);
+        color_img = TargetImage(EdramBase(color_info), pitch, ColorTargetFormatOf(color_info.color_format), false);
+        depth_img = TargetImage(EdramBase(depth_info), pitch, DkImageFormat_Z24S8, true);
       } else if (mode == xenos::EdramMode::kDepthOnly) {
         // Depth-only through the alias: the XDK fills a color surface's EDRAM this way too.
-        auto it = targets_.find((uint64_t(depth_info.depth_base) << 32) | (uint64_t(pitch) << 1));
+        auto it = targets_.find((uint64_t(EdramBase(depth_info)) << 32) | (uint64_t(pitch) << 1));
         if (it != targets_.end()) color_img = it->second;
-        else depth_img = TargetImage(depth_info.depth_base, pitch, DkImageFormat_Z24S8, true);
+        else depth_img = TargetImage(EdramBase(depth_info), pitch, DkImageFormat_Z24S8, true);
       }
       if (!color_img && !depth_img) continue;
       BindTargets(cmd, color_img, depth_img);
@@ -3288,13 +3294,13 @@ class Deko3dCommandProcessor : public CommandProcessor {
       // The stencil as the guest clear draw writes it (replace with its reference); a clear with the stencil off keeps
       // the stencil (the mask a later draw tests).
       if (depth_img) dkCmdBufClearDepthStencil(cmd, true, z, stencil_mask, stencil_ref);
-      Checkpoint(f, "clear EDRAM color=%u depth=%u rect %u,%u %ux%u", color_info.color_base, depth_info.depth_base, sc.x, sc.y, sc.width, sc.height);
+      Checkpoint(f, "clear EDRAM color=%u depth=%u rect %u,%u %ux%u", EdramBase(color_info), EdramBase(depth_info), sc.x, sc.y, sc.width, sc.height);
       {
         char key[96];
-        std::snprintf(key, sizeof(key), "clear %u %u %u %u %u %u %u %u", uint32_t(mode), color_info.color_base, depth_info.depth_base, pitch,
+        std::snprintf(key, sizeof(key), "clear %u %u %u %u %u %u %u %u", uint32_t(mode), EdramBase(color_info), EdramBase(depth_info), pitch,
                       sc.x, sc.y, sc.width, sc.height);
         LogOnce(key, "clear %s%s at EDRAM %u/%u pitch %u: rect %u,%u %ux%u color %g %g %g %g z %g stencil %02X mask %02X (alias x%u)",
-                color_img ? "color" : "", depth_img ? " depth" : "", color_info.color_base, depth_info.depth_base, pitch, sc.x, sc.y,
+                color_img ? "color" : "", depth_img ? " depth" : "", EdramBase(color_info), EdramBase(depth_info), pitch, sc.x, sc.y,
                 sc.width, sc.height, color[0], color[1], color[2], color[3], z, stencil_ref, stencil_mask, scale);
       }
       clears_++;
@@ -3311,6 +3317,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
   void ResolveDepth(Frame& f, const draw_util::ResolveInfo& info) {
     DkCmdBuf cmd = f.cmdbuf;
     const uint32_t src_pitch = info.depth_edram_info.pitch_tiles * 80;
+    const uint32_t edram_base = ResolveBase(EdramBase(register_file_->Get<reg::RB_DEPTH_INFO>()), info.depth_edram_info.base_tiles);
     uint32_t x = info.coordinate_info.edram_offset_x_div_8 * 8, y = info.coordinate_info.edram_offset_y_div_8 * 8;
     uint32_t w = info.coordinate_info.width_div_8 * 8, h = info.height_div_8 * 8;
     const uint32_t dest_pitch = info.copy_dest_coordinate_info.pitch_aligned_div_32 * 32;
@@ -3318,15 +3325,15 @@ class Deko3dCommandProcessor : public CommandProcessor {
     const uint32_t dx = info.copy_dest_coordinate_info.offset_x_div_8 * 8, dy = info.copy_dest_coordinate_info.offset_y_div_8 * 8;
     {
       char key[96];
-      std::snprintf(key, sizeof(key), "depthresolve %u %u %u %u %u %u %08X %u %u", info.depth_edram_info.base_tiles, src_pitch, x, y, w, h,
+      std::snprintf(key, sizeof(key), "depthresolve %u %u %u %u %u %u %08X %u %u", edram_base, src_pitch, x, y, w, h,
                     info.copy_dest_base, dx, dy);
       LogOnce(key, "depth resolve EDRAM %u format %u pitch %u rect %u,%u %ux%u -> %08X at %u,%u (dest format %u endian %u pitch %u rows %u)%s",
-              info.depth_edram_info.base_tiles, uint32_t(info.depth_edram_info.format), src_pitch, x, y, w, h, info.copy_dest_base, dx, dy,
+              edram_base, uint32_t(info.depth_edram_info.format), src_pitch, x, y, w, h, info.copy_dest_base, dx, dy,
               uint32_t(info.copy_dest_info.copy_dest_format), uint32_t(info.copy_dest_info.copy_dest_endian), dest_pitch, dest_height,
               depth_fs_ && present_vs_ ? "" : " ignored: no depthcopy shader");
     }
     if (!depth_fs_ || !present_vs_) return;
-    HostImage* src = TargetImage(info.depth_edram_info.base_tiles, src_pitch, DkImageFormat_Z24S8, true);
+    HostImage* src = TargetImage(edram_base, src_pitch, DkImageFormat_Z24S8, true);
     if (!src) return;
     HostImage* dst = GuestImage(f, info.copy_dest_base, dx + w, dy + h, DkImageFormat_R32_Float, true, 0, 0, src->scaled);
     if (!dst) return;
@@ -3374,7 +3381,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     DkResHandle handle = dkMakeTextureHandle(slot, clamp);  // nearest
     dkCmdBufBindTextures(cmd, DkStage_Fragment, 0, &handle, 1);
     dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
-    Checkpoint(f, "depth resolve EDRAM %u %ux%u rect %u,%u %ux%u -> %08X %ux%u at %u,%u", info.depth_edram_info.base_tiles, src->width,
+    Checkpoint(f, "depth resolve EDRAM %u %ux%u rect %u,%u %ux%u -> %08X %ux%u at %u,%u", edram_base, src->width,
                src->height, x, y, w, h, info.copy_dest_base, dst->width, dst->height, dx, dy);
     dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
     if (!dx && !dy && w == dest_pitch && !(w & 31)) {
@@ -3398,12 +3405,15 @@ class Deko3dCommandProcessor : public CommandProcessor {
       ResolveDepth(f, info);
       return true;
     }
+    const uint32_t src_select = uint32_t(regs.Get<reg::RB_COPY_CONTROL>().copy_src_select) & 3;
+    const uint32_t edram_base = ResolveBase(EdramBase(regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[src_select])),
+                                            info.color_edram_info.base_tiles);
     if (info.color_edram_info.format_is_64bpp) {
-      LogOnce("resolve64", "64-bit color resolve and clear at EDRAM %u are unsupported", info.color_edram_info.base_tiles);
+      LogOnce("resolve64", "64-bit color resolve and clear at EDRAM %u are unsupported", edram_base);
       return true;
     }
     uint32_t src_pitch = info.color_edram_info.pitch_tiles * 80;
-    HostImage* src = TargetImage(info.color_edram_info.base_tiles, src_pitch, DkImageFormat_RGBA8_Unorm, false);
+    HostImage* src = TargetImage(edram_base, src_pitch, DkImageFormat_RGBA8_Unorm, false);
     if (!src) return true;
     uint32_t x = info.coordinate_info.edram_offset_x_div_8 * 8, y = info.coordinate_info.edram_offset_y_div_8 * 8;
     uint32_t w = info.coordinate_info.width_div_8 * 8, h = info.height_div_8 * 8;
@@ -3413,7 +3423,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
                         xenos::IsColorResolveFormatBitwiseEquivalent(src_format, info.copy_dest_info.copy_dest_format) &&
                         !info.copy_dest_info.copy_dest_exp_bias;
     if (!packed && src->format != DkImageFormat_RGBA8_Unorm && src->format != DkImageFormat_RGBA8_Unorm_sRGB) {
-      LogOnce("resolvefmt", "color resolve EDRAM %u format %u to format %u bias %d swap %u -> %08X is unsupported", info.color_edram_info.base_tiles,
+      LogOnce("resolvefmt", "color resolve EDRAM %u format %u to format %u bias %d swap %u -> %08X is unsupported", edram_base,
               uint32_t(src_format), uint32_t(info.copy_dest_info.copy_dest_format), info.copy_dest_info.copy_dest_exp_bias,
               info.copy_dest_info.copy_dest_swap, info.copy_dest_base);
       if (info.IsClearingColor()) {
@@ -3443,7 +3453,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     if (dst->rb_swapped) {
       char key[32];
       std::snprintf(key, sizeof key, "resolveswap %08X", info.copy_dest_base);
-      LogOnce(key, "resolve EDRAM %u format %u -> %08X with red/blue swap", info.color_edram_info.base_tiles,
+      LogOnce(key, "resolve EDRAM %u format %u -> %08X with red/blue swap", edram_base,
               uint32_t(src_format), info.copy_dest_base);
     }
     dst->content_serial = serial_;
@@ -3468,7 +3478,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
         dst->resolve_format = uint32_t(info.copy_dest_info.copy_dest_format);
         dst->resolve_endian = uint32_t(info.copy_dest_info.copy_dest_endian);
       }
-      Checkpoint(f, "resolve EDRAM %u %ux%u rect %u,%u %ux%u -> %08X %ux%u at %u,%u", info.color_edram_info.base_tiles, src->width, src->height, x, y, w, h, info.copy_dest_base, dst->width, dst->height, dx, dy);
+      Checkpoint(f, "resolve EDRAM %u %ux%u rect %u,%u %ux%u -> %08X %ux%u at %u,%u", edram_base, src->width, src->height, x, y, w, h, info.copy_dest_base, dst->width, dst->height, dx, dy);
       dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
     }
     if (info.IsClearingColor()) {
@@ -3478,14 +3488,14 @@ class Deko3dCommandProcessor : public CommandProcessor {
       uint32_t c = info.rb_color_clear;
       float color[4] = {((c >> 16) & 0xFF) / 255.0f, ((c >> 8) & 0xFF) / 255.0f, (c & 0xFF) / 255.0f, ((c >> 24) & 0xFF) / 255.0f};
       dkCmdBufClearColor(cmd, 0, DkColorMask_RGBA, color);
-      Checkpoint(f, "resolve clear EDRAM %u rect %u,%u %ux%u", info.color_edram_info.base_tiles, x, y, w, h);
+      Checkpoint(f, "resolve clear EDRAM %u rect %u,%u %ux%u", edram_base, x, y, w, h);
     }
     {
       // Every distinct resolve (source rect, destination and offset) once: the frame structure.
       char key[96];
-      std::snprintf(key, sizeof(key), "resolve %u %u %u %u %u %u %08X %u %u", info.color_edram_info.base_tiles, src_pitch, x, y, w, h,
+      std::snprintf(key, sizeof(key), "resolve %u %u %u %u %u %u %08X %u %u", edram_base, src_pitch, x, y, w, h,
                     info.copy_dest_base, dx, dy);
-      LogOnce(key, "resolve EDRAM %u pitch %u rect %u,%u %ux%u -> %08X (%ux%u image) at %u,%u%s", info.color_edram_info.base_tiles, src_pitch,
+      LogOnce(key, "resolve EDRAM %u pitch %u rect %u,%u %ux%u -> %08X (%ux%u image) at %u,%u%s", edram_base, src_pitch,
               x, y, w, h, info.copy_dest_base, dst->width, dst->height, dx, dy, info.IsClearingColor() ? ", then cleared" : "");
     }
     resolves_++;
