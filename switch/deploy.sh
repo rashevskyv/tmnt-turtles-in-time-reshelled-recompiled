@@ -1,8 +1,10 @@
 #!/bin/bash
 # Copies the staged Switch build to the console and verifies every file by SHA-1 (run in WSL as root).
-#   switch/deploy.sh [push|game|logs]   console: TMNT_FTP=ip:port (default 192.168.50.69:5000)
+#   switch/deploy.sh [push|clean|game|logs]   console: TMNT_FTP=ip:port (default 192.168.50.69:5000)
 # push: tmnt.nro (NACP version checked first), the deko3d marker and every staged shader, each through
-#       switch/push_verified.sh (.part upload, read-back, SHA-1, rename).
+#       switch/push_verified.sh (.part upload, read-back, SHA-1, rename). Then clean.
+# clean: deletes older versions, /switch/tmnt-<number>*.nro and /switch/tmnt-<number>*/tmnt*.nro with the empty folder:
+#       a second entry in hbmenu gets started by mistake. /switch/tmnt itself is never touched.
 # game: the extracted game ($TMNT_ROOT/src/game/extracted) -> sdmc:/switch/tmnt/game/, file by file, verified.
 # logs: tmnt_log_<build id>.txt and tmnt_rex_log.txt -> switch/logs/ (git-ignored).
 set -eu
@@ -12,6 +14,20 @@ BUILD=${SWITCH_BUILD_DIR:-${TMNT_ROOT:-/root/tmntu}/src/out/build/switch}
 STAGE=$BUILD/stage
 GAME=${TMNT_GAME_DIR:-${TMNT_ROOT:-/root/tmntu}/src/game/extracted}
 P=switch/push_verified.sh
+ftp_names() { curl -sS -m 20 "ftp://$CLX_FTP$1/" | tr -d '\r' | awk '{print $NF}'; }
+clean_old() {
+    local n f cmds
+    for n in $(ftp_names /switch | awk '/^tmnt-[0-9]/'); do
+        cmds=()
+        case "$n" in
+            *.nro) cmds=(-Q "DELE /switch/$n") ;;
+            *) for f in $(ftp_names "/switch/$n" | awk '/^tmnt.*\.nro$/'); do cmds+=(-Q "DELE /switch/$n/$f"); done
+               cmds+=(-Q "*RMD /switch/$n") ;;  # refused when the folder holds anything else
+        esac
+        curl -sS -m 30 "${cmds[@]}" "ftp://$CLX_FTP/switch/" -o /dev/null && echo "removed old version: /switch/$n"
+    done
+    echo "TMNT entries left: $(ftp_names /switch | awk '/^tmnt/' | tr '\n' ' ')"
+}
 case "${1:-push}" in
     push)
         VERSION=$(grep -o 'TMNT_VERSION "[^"]*"' "$BUILD/tmnt_version.h" | cut -d'"' -f2)
@@ -22,7 +38,9 @@ case "${1:-push}" in
         for f in "$STAGE"/shaders/*; do args+=("$f" "/switch/tmnt/shaders/$(basename "$f")"); done
         bash $P "${args[@]}"
         echo "pushed version $VERSION"
+        clean_old
         ;;
+    clean) clean_old ;;
     game)
         args=()
         while IFS= read -r f; do args+=("$GAME/$f" "/switch/tmnt/game/$f"); done < <(cd "$GAME" && find . -type f | sed 's#^\./##')
@@ -41,5 +59,5 @@ case "${1:-push}" in
             curl -sS -o "switch/logs/$log" "ftp://$CLX_FTP/switch/tmnt/$log" && echo "switch/logs/$log" || true
         done
         ;;
-    *) sed -n '2,8p' "$0"; exit 1 ;;
+    *) sed -n '2,10p' "$0"; exit 1 ;;
 esac
