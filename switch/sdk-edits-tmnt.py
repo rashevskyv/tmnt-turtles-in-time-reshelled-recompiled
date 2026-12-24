@@ -81,6 +81,11 @@ edit('resources/templates/codegen/pch_h.inja', [
                          !((s)[10] == ' ' && (s)[13] == 'c'))
 static_assert(REX_NX_STACK("ctx.r1.u32") && REX_NX_STACK("ctx.r1.u32 + -16") && !REX_NX_STACK("ctx.r11.u32 + 8") &&
               !REX_NX_STACK("ctx.r1.u32 + ctx.r11.u32"));
+// "REX_STORE_U32(ea, ctx.r1.u32)": stwu/stwux r1, the store at the entry of every function with a frame. The codegen
+// prints its address as `ea`, but it is always the new r1 (30,099 of 30,099 places): a stack access too.
+#define REX_NX_FRAME(x, y) ((x)[0] == 'e' && (x)[1] == 'a' && (x)[2] == 0 && (y)[0] == 'c' && (y)[4] == 'r' && \\
+                            (y)[5] == '1' && (y)[6] == '.' && (y)[10] == 0)
+static_assert(REX_NX_FRAME("ea", "ctx.r1.u32") && !REX_NX_FRAME("ea", "ctx.r11.u32") && !REX_NX_FRAME("ea", "ctx.r10.u32"));
 // Top nibbles that may fold: 7 (only 0x7F...), 9, C-F. A store also takes the slow way for A and B (dirty pages).
 static inline __attribute__((always_inline)) u8* rex_nx_addr(u8* base, u32 a, bool stack) {
   if (!stack && __builtin_expect((0xF280u >> (a >> 28)) & 1u, 0)) return base + a + rex_nx_host_offset(a);
@@ -134,7 +139,7 @@ static_assert([] {  // the nibble masks agree with the fold table
 #define REX_RAW_ADDR_S(x, s) rex_nx_addr(base, (u32)(x), REX_NX_STACK(s))
 #define REX_STORE_U8(x, y) rex_nx_store<u8>(base, (u32)(x), (y), REX_NX_STACK(#x))
 #define REX_STORE_U16(x, y) rex_nx_store<u16>(base, (u32)(x), __builtin_bswap16(y), REX_NX_STACK(#x))
-#define REX_STORE_U32(x, y) rex_nx_store<u32>(base, (u32)(x), __builtin_bswap32(y), REX_NX_STACK(#x))
+#define REX_STORE_U32(x, y) rex_nx_store<u32>(base, (u32)(x), __builtin_bswap32(y), REX_NX_STACK(#x) || REX_NX_FRAME(#x, #y))
 #define REX_STORE_U64(x, y) rex_nx_store<u64>(base, (u32)(x), __builtin_bswap64(y), REX_NX_STACK(#x))
 #endif
 

@@ -6,7 +6,7 @@
 # clean: deletes older versions, /switch/tmnt-<number>*.nro and /switch/tmnt-<number>*/tmnt*.nro with the empty folder:
 #       a second entry in hbmenu gets started by mistake. /switch/tmnt itself is never touched.
 # game: the extracted game ($TMNT_ROOT/src/game/extracted) -> sdmc:/switch/tmnt/game/, file by file, verified.
-# logs: tmnt_log_<build id>.txt and tmnt_rex_log.txt -> switch/logs/ (git-ignored).
+# logs: tmnt_log_<build id>.txt, tmnt_rex_log.txt and tmnt_stacks_<build id>.bin -> switch/logs/ (git-ignored).
 set -eu
 cd "$(dirname "$0")/.."
 export CLX_FTP=${TMNT_FTP:-192.168.50.69:5000}
@@ -56,7 +56,7 @@ case "${1:-push}" in
         # (<version>-<YYYYMMDDTHHMMZ>; a version sort would put 0.100 before 0.99).
         [ -n "$ID" ] || ID=$(curl -sS "ftp://$CLX_FTP/switch/tmnt/" | tr -d '\r' | awk '{print $NF}' |
             sed -n 's/^tmnt_log_\(.*-\([0-9]\{8\}T[0-9]\{4\}Z\)\)\.txt$/\2 \1/p' | sort | tail -n 1 | cut -d' ' -f2 || true)
-        for log in "tmnt_log${ID:+_$ID}.txt" tmnt_rex_log.txt; do
+        for log in "tmnt_log${ID:+_$ID}.txt" tmnt_rex_log.txt "tmnt_stacks${ID:+_$ID}.bin"; do
             curl -sS -o "switch/logs/$log" "ftp://$CLX_FTP/switch/tmnt/$log" && echo "switch/logs/$log" || true
         done
         ;;

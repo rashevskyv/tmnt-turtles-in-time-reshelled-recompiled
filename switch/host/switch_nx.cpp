@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <iterator>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -534,17 +535,55 @@ void record_lock_wait(SampledThread& st, const ThreadContext& ctx) {
     }
 }
 
+// The main thread's whole call stack at every sample, for time per guest function with all it calls (tools/stacks.py):
+// sdmc:/switch/tmnt/tmnt_stacks_<build id>.bin. GCC keeps the frame chain (x29) in every function that calls another.
+struct StackSample {
+    u32 swap, ms;
+    u32 at[62];  // pc, lr, then the return addresses, as ELF offsets; 0 = end
+} stack_ring[256];
+volatile u32 stack_head = 0, stack_tail = 0;
+
+// Called while the thread is paused; end = the end of its stack.
+void record_stack(const ThreadContext& ctx, u64 stack, u64 end) {
+    const u64 base = reinterpret_cast<u64>(&_start);
+    const u32 head = stack_head;
+    if (ctx.sp < stack || ctx.sp >= end || head - stack_tail >= std::size(stack_ring)) return;
+    StackSample& s = stack_ring[head % std::size(stack_ring)];
+    s = {rex_nx_swaps, u32(armTicksToNs(armGetSystemTick()) / 1'000'000), {u32(ctx.pc.x - base), u32(ctx.lr - base)}};
+    u64 fp = ctx.fp;
+    for (u32 i = 2; i < std::size(s.at) && fp >= ctx.sp && fp + 16 <= end && (fp & 15) == 0; i++) {
+        const u64* frame = reinterpret_cast<const u64*>(fp);
+        s.at[i] = u32(frame[1] - base);
+        if (frame[0] <= fp) break;
+        fp = frame[0];
+    }
+    __atomic_store_n(&stack_head, head + 1, __ATOMIC_RELEASE);
+}
+
+void write_stacks() {
+    static FILE* file = std::fopen("sdmc:/switch/tmnt/tmnt_stacks_" TMNT_BUILD_ID ".bin", "ab");
+    const u32 head = __atomic_load_n(&stack_head, __ATOMIC_ACQUIRE);
+    // 25 KB a second; the file stops growing at 32 MB
+    for (; stack_tail != head; stack_tail = stack_tail + 1) {
+        if (file && std::ftell(file) < (32 << 20)) std::fwrite(&stack_ring[stack_tail % std::size(stack_ring)], sizeof(StackSample), 1, file);
+    }
+    if (file) std::fflush(file);
+}
+
 void sampler_loop(void*) {
     while (sampler_running) {
         svcSleepThread(10'000'000LL);
         for (SampledThread& st : sampled) {
             Handle handle = INVALID_HANDLE;
+            u64 stack = 0, stack_end = 0;
             mutexLock(&nx_threads_lock);
             int seen = 0;
             for (const NxThread& t : nx_threads) {
                 if (t.thread != nullptr && std::strncmp(t.name, st.prefix, std::strlen(st.prefix)) == 0) {
                     if (seen++ < st.ordinal) continue;
                     handle = t.handle;
+                    stack = reinterpret_cast<u64>(t.thread->stack_mirror);
+                    stack_end = stack + t.thread->stack_sz;
                     std::strncpy(st.name, t.name, sizeof(st.name) - 1);
                     break;
                 }
@@ -557,6 +596,7 @@ void sampler_loop(void*) {
             }
             ThreadContext ctx;
             const Result rc = svcGetThreadContext3(&ctx, handle);
+            if (R_SUCCEEDED(rc) && &st == sampled) record_stack(ctx, stack, stack_end);
             svcSetThreadActivity(handle, ThreadActivity_Runnable);
             if (R_FAILED(rc)) {
                 st.failed++;
@@ -628,6 +668,7 @@ void log_flush_loop(void*) {
     u64 last_profile = start;
     for (unsigned tick = 1; log_flush_running; tick++) {
         svcSleepThread(500'000'000LL);
+        if (sampler_running) write_stacks();
         if (tick % 4 == 0) {
             u64 used = 0;
             svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
