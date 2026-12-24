@@ -68,6 +68,7 @@ TIMED(82275B80)
 TIMED(8226ACA0)
 TIMED(82279318)
 TIMED(82553630)
+TIMED(82129F58)  // not a callee: the fence wait inside the phases above, for every thread
 
 // Phases of 0.2 ms and more per frame, longest first; clears the counters.
 extern "C" void rex_nx_print_guest_phases(unsigned frames) {
