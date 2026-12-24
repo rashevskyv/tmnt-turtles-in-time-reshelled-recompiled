@@ -15,15 +15,15 @@ namespace {
 
 constexpr DeviceId kPad = static_cast<DeviceId>(0x4E580000);  // "NX"
 
-// A confirms and B cancels, as everywhere on the Switch (the user's word, 0.118); Y/X stay positional: they sit where
-// the 360's X/Y sit.
+// By position, as on the 360 pad: the button at the bottom is the 360's A, the one on the right its B (the user's word,
+// 2026-12-25). In menus A confirms and B cancels all the same: menu_buttons_nx.cpp swaps the two there.
 struct ButtonMap {
   uint64_t nx;
   uint16_t x360;
 };
 constexpr ButtonMap kButtons[] = {
-    {HidNpadButton_A, X_INPUT_GAMEPAD_A},
-    {HidNpadButton_B, X_INPUT_GAMEPAD_B},
+    {HidNpadButton_B, X_INPUT_GAMEPAD_A},
+    {HidNpadButton_A, X_INPUT_GAMEPAD_B},
     {HidNpadButton_Y, X_INPUT_GAMEPAD_X},
     {HidNpadButton_X, X_INPUT_GAMEPAD_Y},
     {HidNpadButton_Plus, X_INPUT_GAMEPAD_START},
@@ -37,6 +37,14 @@ constexpr ButtonMap kButtons[] = {
     {HidNpadButton_Left, X_INPUT_GAMEPAD_DPAD_LEFT},
     {HidNpadButton_Right, X_INPUT_GAMEPAD_DPAD_RIGHT},
 };
+
+// For the settings menu: the physical A confirms there.
+constexpr uint16_t SwapAB(uint16_t b) {
+  return uint16_t((b & ~(X_INPUT_GAMEPAD_A | X_INPUT_GAMEPAD_B)) | (b & X_INPUT_GAMEPAD_A ? X_INPUT_GAMEPAD_B : 0) |
+                  (b & X_INPUT_GAMEPAD_B ? X_INPUT_GAMEPAD_A : 0));
+}
+static_assert(SwapAB(X_INPUT_GAMEPAD_A) == X_INPUT_GAMEPAD_B && SwapAB(X_INPUT_GAMEPAD_B) == X_INPUT_GAMEPAD_A &&
+              SwapAB(X_INPUT_GAMEPAD_X | X_INPUT_GAMEPAD_START) == (X_INPUT_GAMEPAD_X | X_INPUT_GAMEPAD_START));
 
 int16_t ClampStick(int32_t v) {
   if (v > 32767) v = 32767;
@@ -98,7 +106,7 @@ X_RESULT NXInputDriver::GetDeviceCapabilities(DeviceId id, uint32_t flags, X_INP
 
 // Scheduled presses from sdmc:/switch/tmnt/pad.txt, one per line: "<seconds>:<BUTTON>[+BUTTON][:<hold ms>]"
 // (START BACK A B X Y LB RB LT RT UP DOWN LEFT RIGHT LS RS, the sticks LSUP LSDOWN LSLEFT LSRIGHT RSUP
-// RSDOWN RSLEFT RSRIGHT; the hold defaults to 200 ms), seconds
+// RSDOWN RSLEFT RSRIGHT; the names are the 360's, so in the game's menus B confirms and A cancels; the hold defaults to 200 ms), seconds
 // from the driver's start. Test automation in Eden and on the console: the keyboard in Eden needs
 // focus, this does not. A "#" starts a comment.
 void NXInputDriver::LoadSchedule() {
@@ -222,7 +230,7 @@ X_RESULT NXInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
     }
     out_state->packet_number = packet_number_;
     // The settings menu (nx_menu.cpp): minus opens it; while it is open the game sees an idle pad.
-    if (rex_nx_menu_input(out_state->gamepad.buttons, out_state->gamepad.thumb_lx, out_state->gamepad.thumb_ly)) {
+    if (rex_nx_menu_input(SwapAB(buttons) | scheduled, out_state->gamepad.thumb_lx, out_state->gamepad.thumb_ly)) {
       std::memset(&out_state->gamepad, 0, sizeof(out_state->gamepad));
     }
   }

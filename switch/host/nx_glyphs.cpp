@@ -1,5 +1,5 @@
-// Button glyphs for the Switch's button positions. A and B map by name since 0.118; Y and X map by position (Switch
-// Y = 360 X, X = Y), so the game's X/Y glyphs are swapped in the menu bundles as the game unpacks them
+// Button glyphs for the Switch's button positions. In menus A and B go by name (menu_buttons_nx.cpp), so their glyphs are
+// right there; Y and X map by position (Switch Y = 360 X, X = Y), so the game's X/Y glyphs are swapped in the menu bundles as the game unpacks them
 // (fire_menu_hook.cpp): the game data on the card stays untouched.
 // The glyph texture keys (from the game's ps3_button_swap.swp) occur only in the menu bundles f88d0000.bin and
 // f88d0002.bin of TMNT.bf, inside their LZO data: no read of TMNT.bf holds them (consoles 0.56-0.104 swapped nothing
