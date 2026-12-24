@@ -19,8 +19,9 @@ REX_HOOK_RAW(sub_82123950) {
   using Clock = std::chrono::steady_clock;
   static thread_local Clock::time_point wait_start, last_round;
   const auto entry = Clock::now();
-  // Rounds of one wait follow each other within microseconds; a longer gap is a new wait.
-  if (entry - last_round > 20us) wait_start = entry;
+  // Rounds of one wait follow each other within microseconds; a longer gap is a new wait. 100 us leaves room for a slow
+  // loop body on the console: a gap taken for a new wait every round would mean no sleep at all.
+  if (entry - last_round > 100us) wait_start = entry;
   __imp__sub_82123950(ctx, base);
   if (ctx.r3.u32 && entry - wait_start > 30us) std::this_thread::sleep_for(50us);
   last_round = Clock::now();

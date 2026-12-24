@@ -311,7 +311,7 @@ class Translator:
     def tex_size(self, slot):
         """vec2 of texture slot's level-0 size. Pixel shaders read it from the TexSize buffer (binding 2) the backend
         fills with the bound images' sizes (renut 2.32): textureSize is a TXQ on Maxwell, at the texture units' rate
-        (PS 50E37CF263DBED92: 4 TXQ). The values are what textureSize returns, the divisions stay: the same results."""
+        (PS 50E37CF263DBED92: 4 TXQ). The values are the guest's sizes (textureSize at 720P, 4/3 of it at 540P), the divisions stay."""
         if self.stage != 'frag':
             return 'vec2(textureSize(tf_%d, 0))' % slot
         self.tex_sizes.add(slot)

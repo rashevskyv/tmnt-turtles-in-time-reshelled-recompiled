@@ -1331,7 +1331,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
     // Uniforms: the ALU constants and the system constants, per stage.
     if (!BindUniforms(f, vs, ps, vi, regs)) { skipped_++; return true; }
     // The bound textures' sizes for the pixel shaders that read them (xenos2glsl tex_size, TexSize at binding 2) in
-    // place of textureSize, a TXQ each (renut 2.32). The values are the images' own sizes, what textureSize returns.
+    // place of textureSize, a TXQ each (renut 2.32). The values are the images' sizes in guest
+    // pixels: what textureSize returns, except at 540P (HostImage::scaled), where textureSize is 3/4 of them.
     // A slot this draw does not bind keeps an older value: a shader reads only the slots it binds.
     if (ps->tex_sizes || depth_restore) {  // depthrestore.frag reads it too
       float ts[64];
@@ -2292,7 +2293,9 @@ class Deko3dCommandProcessor : public CommandProcessor {
   // pool is a bump allocator and a per-frame resize ping-pong filled 448 MB in minutes (finding 0.22).
   std::vector<HostImage*> free_images_;
   void RecycleImage(HostImage* img) {
-    if (img && !img->is_depth) free_images_.push_back(img);
+    if (!img || img->is_depth) return;
+    img->guest_base = 0;  // the frame's cached texture binds (Frame::TexBind) of this image are stale now
+    free_images_.push_back(img);
   }
 
   static bool BlockCompressed(DkImageFormat format) {
@@ -2689,6 +2692,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
       if (it == guest_images_.end()) return nullptr;
       HostImage* r = it->second;
       const uint32_t lw = std::max(1u, size >> level);
+      if (r->from_resolve && r->scaled) LogOnce("cube540", "cube face at %08X is a 540P image: not copied", r->guest_base);
       return r->from_resolve && !r->depth_resolve && !r->scaled && r->content_serial && r->width >= lw && r->height >= lw ? r : nullptr;
     };
     HostImage* first = resolve_at(0, 0);
@@ -3342,7 +3346,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     BindTargets(cmd, dst, nullptr);
     // The triangle's uv spans the viewport: the whole source image, placed so that source x,y lands on dx,dy.
     const float px = src->scaled ? 0.75f : 1.0f;
-    DkViewport vp{(float(dx) - float(x)) * px, (float(dy) - float(y)) * px, float(src->width) * px, float(src->height) * px, 0.0f, 1.0f};
+    DkViewport vp{(float(dx) - float(x)) * px, (float(dy) - float(y)) * px, float(src->PxUp(src->width)), float(src->PxUp(src->height)), 0.0f, 1.0f};
     dkCmdBufSetViewports(cmd, 0, &vp, 1);
     const DkScissor sc = dst->PxScissor({dx, dy, w, h});
     dkCmdBufSetScissors(cmd, 0, &sc, 1);
