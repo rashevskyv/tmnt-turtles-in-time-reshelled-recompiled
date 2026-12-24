@@ -133,13 +133,18 @@ fi
 cmake -S "$SRC" -B "$BUILD" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" \
     -DCMAKE_BUILD_TYPE=Release \
-    -DREXSDK_DIR="$SDK" -DNVK_SDK="$NVK_SDK" -DTMNT_VERSION="$VERSION" -DTMNT_ICON="$ICON" \
+    -DREXSDK_DIR="$SDK" -DREXGLUE_HOST_CLI="$CLI" -DNVK_SDK="$NVK_SDK" -DTMNT_VERSION="$VERSION" -DTMNT_ICON="$ICON" \
     -DTMNT_DEKO3D_LIB="${TMNT_DEKO3D_LIB:-deko3d}" -DTMNT_SWITCH_LTO="$LTO" \
     -DREXGLUE_ENABLE_TRACY=OFF -DREXGLUE_ENABLE_PERF_COUNTERS=ON > "$BUILD/configure.log" 2>&1 \
     || { tail -20 "$BUILD/configure.log"; exit 1; }
 # A failed build must not leave the previous NRO behind for deploy.sh.
 rm -f "$BUILD/tmnt.nro"
 cmake --build "$BUILD" --parallel "${TMNT_JOBS:-12}" ${1:+--target "$@"}
+# The build runs the codegen once more. With another tree's CLI (a stale REXGLUE_HOST_CLI in the CMake cache) it wrote
+# headers without this tree's SDK edits, and 0.120 came out without the new memory macros.
+for h in "$SRC"/generated/*/*_pch.h; do
+    grep -q 'define REX_NX_STACK' "$h" || { echo "no SDK edits in $h"; rm -f "$BUILD/tmnt.nro"; exit 1; }
+done
 ls -la "$BUILD"/tmnt.nro "$BUILD"/tmnt.elf 2>/dev/null || true
 sha1sum "$BUILD"/tmnt.nro 2>/dev/null || true
 # What hbmenu will show; the NACP version must be this build's.
