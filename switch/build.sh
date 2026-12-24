@@ -20,7 +20,7 @@ export DEVKITPRO=${DEVKITPRO:-/opt/devkitpro}
 PATH=$(printf %s "$PATH" | tr : '\n' | awk '!/^\/mnt\//' | paste -sd:)
 export PATH=$DEVKITPRO/tools/bin:$DEVKITPRO/devkitA64/bin:$PATH
 # TMNT_LTO=ON: link-time optimisation (switch/switch.cmake TMNT_SWITCH_LTO), in its own build folder; the log's name
-# ends in "-lto". The last four builds keep their ELF in $ROOT/elf (addr2line for the PC sampler and crash reports).
+# ends in "-lto". No old builds are kept: deploy.sh keeps the ELF of the version on the console, git has the rest.
 LTO=${TMNT_LTO:-OFF}; LTO=${LTO^^}
 FLAVOUR=$([ "$LTO" = ON ] && echo "-lto" || true)
 BUILD=${TMNT_BUILD_DIR:-$SRC/out/build/switch$FLAVOUR}
@@ -149,9 +149,6 @@ ls -la "$BUILD"/tmnt.nro "$BUILD"/tmnt.elf 2>/dev/null || true
 sha1sum "$BUILD"/tmnt.nro 2>/dev/null || true
 # What hbmenu will show; the NACP version must be this build's.
 python3 "$SRC/tools/nro_nacp.py" "$BUILD/tmnt.nro" "$VERSION"
-mkdir -p "$ROOT/elf"
-cp "$BUILD/tmnt.elf" "$ROOT/elf/tmnt-$BUILD_ID.elf"
-ls -t "$ROOT"/elf/tmnt-*-*.elf | tail -n +5 | xargs -r rm  # 700 MB each; a release's ELF has no stamp in its name and stays
 
 # Staging next to the NRO in $BUILD/stage/: the card folder sdmc:/switch/tmnt/shaders/ is only the fallback of an
 # NRO without shaders; the copy keeps that folder current.

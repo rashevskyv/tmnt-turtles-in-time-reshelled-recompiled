@@ -32,7 +32,8 @@ case "${1:-push}" in
     push)
         VERSION=$(grep -o 'TMNT_VERSION "[^"]*"' "$BUILD/tmnt_version.h" | cut -d'"' -f2)
         python3 tools/nro_nacp.py "$STAGE/tmnt.nro" "$VERSION"
-        mkdir -p "switch/logs/elf/$VERSION" && cp "$BUILD/tmnt.elf" "switch/logs/elf/$VERSION/"  # symbols for console crash reports
+        # Symbols for the crash reports and profiles of the one version on the console; no older ones are kept.
+        rm -rf switch/logs/elf && mkdir -p "switch/logs/elf/$VERSION" && cp "$BUILD/tmnt.elf" "switch/logs/elf/$VERSION/"
         args=("$STAGE/tmnt.nro" /switch/tmnt/tmnt.nro nro "$STAGE/deko3d" /switch/tmnt/deko3d)
         curl -s --ftp-create-dirs -Q "*MKD /switch/tmnt/shaders" "ftp://$CLX_FTP/switch/tmnt/" -o /dev/null || true
         for f in "$STAGE"/shaders/*; do args+=("$f" "/switch/tmnt/shaders/$(basename "$f")"); done
