@@ -68,6 +68,10 @@ edit('src/audio/audio_system.cpp', [
 # Cortex-A57, in every pointer chase) and each store did the same plus the dirty-page test. Now a predicted branch on
 # the top four address bits skips both for the common ranges, and an access through r1 (the guest stack,
 # 0x70000000-0x7EFFFFFF: never folded, never marked) skips the branch too. Same results for every address.
+# Guest loads without `volatile` (0.129): GCC may keep a value in a register and fold the address into the load. A guest
+# loop that polls memory then needs REX_LOOP_BARRIER() at its header (switch/build.sh runs the base's
+# tools/loop_barriers.py on the generated code; the marker line below tells that tool the macro is here). Stores stay
+# volatile: plain ones saved no instructions, and the dirty mark must come after its store. TMNT_KEEP_VOLATILE: as before.
 # The block only redefines the macros: sdk-edits.py's own text must stay, or its next run can not find its anchors.
 edit('resources/templates/codegen/pch_h.inja', [
     ('#define REX_MEMORY_SIZE 0x100000000ull' + NL, '''#if defined(__SWITCH__)
@@ -103,6 +107,14 @@ static_assert([] {  // the nibble masks agree with the fold table
     if (rex_nx_offsets.v[i] && !((0xF280u >> (i >> 4)) & 1u)) return false;
   return true;
 }());
+// sa2-nx optimised codegen: loop barrier (tools/loop_barriers.py)
+#if defined(TMNT_KEEP_VOLATILE)
+#define REX_GUEST_VOLATILE volatile
+#define REX_LOOP_BARRIER() ((void)0)
+#else
+#define REX_GUEST_VOLATILE
+#define REX_LOOP_BARRIER() __asm__ __volatile__("" : "+m"(*(uint8_t (*)[0x100000000ull])base))
+#endif
 #undef REX_RAW_ADDR
 #undef REX_RAW_STORE_ADDR
 #undef REX_LOAD_U8
@@ -115,10 +127,10 @@ static_assert([] {  // the nibble masks agree with the fold table
 #undef REX_STORE_U64
 #define REX_RAW_ADDR(x) rex_nx_addr(base, (u32)(x), REX_NX_STACK(#x))
 #define REX_RAW_STORE_ADDR(x) rex_nx_store_addr(base, (u32)(x), REX_NX_STACK(#x))
-#define REX_LOAD_U8(x) (*(volatile u8*)REX_RAW_ADDR_S(x, #x))
-#define REX_LOAD_U16(x) __builtin_bswap16(*(volatile u16*)REX_RAW_ADDR_S(x, #x))
-#define REX_LOAD_U32(x) __builtin_bswap32(*(volatile u32*)REX_RAW_ADDR_S(x, #x))
-#define REX_LOAD_U64(x) __builtin_bswap64(*(volatile u64*)REX_RAW_ADDR_S(x, #x))
+#define REX_LOAD_U8(x) (*(REX_GUEST_VOLATILE u8*)REX_RAW_ADDR_S(x, #x))
+#define REX_LOAD_U16(x) __builtin_bswap16(*(REX_GUEST_VOLATILE u16*)REX_RAW_ADDR_S(x, #x))
+#define REX_LOAD_U32(x) __builtin_bswap32(*(REX_GUEST_VOLATILE u32*)REX_RAW_ADDR_S(x, #x))
+#define REX_LOAD_U64(x) __builtin_bswap64(*(REX_GUEST_VOLATILE u64*)REX_RAW_ADDR_S(x, #x))
 #define REX_RAW_ADDR_S(x, s) rex_nx_addr(base, (u32)(x), REX_NX_STACK(s))
 #define REX_STORE_U8(x, y) rex_nx_store<u8>(base, (u32)(x), (y), REX_NX_STACK(#x))
 #define REX_STORE_U16(x, y) rex_nx_store<u16>(base, (u32)(x), __builtin_bswap16(y), REX_NX_STACK(#x))

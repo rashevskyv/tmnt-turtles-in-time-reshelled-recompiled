@@ -25,6 +25,8 @@ LTO=${TMNT_LTO:-OFF}; LTO=${LTO^^}
 FLAVOUR=$([ "$LTO" = ON ] && echo "-lto" || true)
 BUILD=${TMNT_BUILD_DIR:-$SRC/out/build/switch$FLAVOUR}
 MANIFEST=tmnt_turtles_in_time_reshelled_manifest.toml
+# The base port's codegen tools: loop_barriers.py (guest loads are not volatile, see sdk-edits-tmnt.py).
+BASE_TOOLS=${TMNT_BASE_TOOLS:-/mnt/d/git/dev/renut-ref/renut_nx_ultimate_base/tools}
 
 [ -f "$NVK_SDK/lib/libvulkan.a" ] || { echo "no NVK: $NVK_SDK/lib/libvulkan.a (cbfd-switch switch/build-nvk.sh)"; exit 1; }
 CLI=$SDK/out/linux-amd64/Release/rexglue
@@ -56,9 +58,10 @@ echo "$EDITS_STAMP" > "$SDK/.tmnt-edits-stamp"
 # The CLI embeds the codegen templates: rebuild it after the SDK edits, and regenerate when the manifest,
 # its config includes or the codegen sources changed.
 cmake --build "$SDK/out/build/linux-amd64" --config Release --target rexglue > "$ROOT/cli-build.log" 2>&1 || { tail -20 "$ROOT/cli-build.log"; exit 1; }
-CG_STAMP=$(cat "$SRC/$MANIFEST" "$SRC"/config/*.toml "$SDK/resources/templates/codegen/pch_h.inja" $(find "$SDK/src/codegen" "$SDK/include/rex/codegen" -type f | sort) | sha1sum | cut -c1-40)
+CG_STAMP=$(cat "$BASE_TOOLS/loop_barriers.py" "$SRC/$MANIFEST" "$SRC"/config/*.toml "$SDK/resources/templates/codegen/pch_h.inja" $(find "$SDK/src/codegen" "$SDK/include/rex/codegen" -type f | sort) | sha1sum | cut -c1-40)
 if [ ! -f "$SRC/generated/default/sources.cmake" ] || [ "$(cat "$SRC/generated/.tmnt-codegen-stamp" 2>/dev/null)" != "$CG_STAMP" ]; then
     (cd "$SRC" && "$CLI" codegen --ignore-stamp $MANIFEST > "$ROOT/codegen.log" 2>&1) || { tail -20 "$ROOT/codegen.log"; exit 1; }
+    python3 "$BASE_TOOLS/loop_barriers.py" "$SRC/generated/default" "$SRC/generated/tmnt_r"
     echo "$CG_STAMP" > "$SRC/generated/.tmnt-codegen-stamp"
 fi
 
@@ -133,17 +136,19 @@ fi
 cmake -S "$SRC" -B "$BUILD" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" \
     -DCMAKE_BUILD_TYPE=Release \
-    -DREXSDK_DIR="$SDK" -DREXGLUE_HOST_CLI="$CLI" -DNVK_SDK="$NVK_SDK" -DTMNT_VERSION="$VERSION" -DTMNT_ICON="$ICON" \
-    -DTMNT_DEKO3D_LIB="${TMNT_DEKO3D_LIB:-deko3d}" -DTMNT_SWITCH_LTO="$LTO" \
+    -DREXSDK_DIR="$SDK" -DREXGLUE_HOST_CLI=/bin/true -DNVK_SDK="$NVK_SDK" -DTMNT_VERSION="$VERSION" -DTMNT_ICON="$ICON" \
+    -DTMNT_DEKO3D_LIB="${TMNT_DEKO3D_LIB:-deko3d}" -DTMNT_SWITCH_LTO="$LTO" -DTMNT_KEEP_VOLATILE="${TMNT_KEEP_VOLATILE:-OFF}" \
     -DREXGLUE_ENABLE_TRACY=OFF -DREXGLUE_ENABLE_PERF_COUNTERS=ON > "$BUILD/configure.log" 2>&1 \
     || { tail -20 "$BUILD/configure.log"; exit 1; }
 # A failed build must not leave the previous NRO behind for deploy.sh.
 rm -f "$BUILD/tmnt.nro"
 cmake --build "$BUILD" --parallel "${TMNT_JOBS:-12}" ${1:+--target "$@"}
-# The build runs the codegen once more. With another tree's CLI (a stale REXGLUE_HOST_CLI in the CMake cache) it wrote
-# headers without this tree's SDK edits, and 0.120 came out without the new memory macros.
+# The build's own codegen step would write the files again without the loop barriers (and with a stale CLI in the CMake
+# cache without the SDK edits: 0.120), so it gets /bin/true above: only the codegen of this script counts.
 for h in "$SRC"/generated/*/*_pch.h; do
     grep -q 'define REX_NX_STACK' "$h" || { echo "no SDK edits in $h"; rm -f "$BUILD/tmnt.nro"; exit 1; }
+    cat "$(dirname "$h")"/*_recomp.*.cpp | grep -q 'REX_LOOP_BARRIER();' ||
+        { echo "no loop barriers next to $h"; rm -f "$BUILD/tmnt.nro"; exit 1; }
 done
 ls -la "$BUILD"/tmnt.nro "$BUILD"/tmnt.elf 2>/dev/null || true
 sha1sum "$BUILD"/tmnt.nro 2>/dev/null || true

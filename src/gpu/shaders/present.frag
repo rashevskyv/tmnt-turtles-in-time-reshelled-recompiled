@@ -13,17 +13,20 @@ layout(std140, binding = 0) uniform Hud { vec4 size; vec4 grid; vec4 style; vec4
 layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 color;
 void main() {
-  // style.w = 1: area downscale, four linear taps a quarter of an output pixel around the centre (the 1920x1080
-  // front buffer on the 1280x720 swapchain covers 1.5 source texels per output pixel); 0: one tap (LINEAR or POINT
-  // by the sampler). Float-only, uniform condition.
-  vec2 q = vec2(0.25) / size.xy;
-  vec3 area = 0.25 * (texture(front, uv + vec2(-q.x, -q.y)).rgb + texture(front, uv + vec2(q.x, -q.y)).rgb +
-                      texture(front, uv + vec2(-q.x, q.y)).rgb + texture(front, uv + vec2(q.x, q.y)).rgb);
-  color = vec4(mix(texture(front, uv).rgb, area, style.w), 1.0);
+  // style.w = 1: the front buffer has another size than the output: four linear taps a quarter of an output pixel
+  // around the centre. 0: the same size, one tap gives the texel itself. Float-only, uniform condition.
+  if (style.w > 0.5) {
+    vec2 q = vec2(0.25) / size.xy;
+    color = vec4(0.25 * (texture(front, uv + vec2(-q.x, -q.y)).rgb + texture(front, uv + vec2(q.x, -q.y)).rgb +
+                         texture(front, uv + vec2(-q.x, q.y)).rgb + texture(front, uv + vec2(q.x, q.y)).rgb), 1.0);
+  } else {
+    color = vec4(texture(front, uv).rgb, 1.0);
+  }
   vec2 p = floor(uv * size.xy) - grid.xy;
   float col = floor(p.x / grid.z);
   float row = floor(p.y / grid.w);
   float inside = step(0.0, p.x) * step(0.0, p.y) * step(col, size.z - 0.5) * step(row, size.w - 0.5);
+  if (inside < 0.5) return;  // most of the picture: no glyph maths
   col = clamp(col, 0.0, 47.0);
   row = clamp(row, 0.0, 15.0);
   int ri = int(row);

@@ -113,6 +113,15 @@ if(TMNT_DEKO3D_LIB STREQUAL "deko3dd")
     target_compile_definitions(tmnt PRIVATE TMNT_DEKO3D_DEBUG_LIB=1)
 endif()
 target_link_libraries(tmnt PRIVATE "${NVK_SDK}/lib/libvulkan.a" ${TMNT_DEKO3D_LIB} lz4 zstd expat z nx m stdc++)
+# The guest code reads memory through casts and plain (not volatile) loads: no type-based aliasing. No contraction: a
+# guest fmul + fadd rounds twice, as on the Xenon (guest fmadd is std::fma).
+option(TMNT_KEEP_VOLATILE "Volatile guest loads, as before 0.129 (to compare)" OFF)
+foreach(_t tmnt tmnt_recomp tmnt_turtles_in_time_reshelled_TMNT_r)
+    target_compile_options(${_t} PRIVATE "$<$<COMPILE_LANGUAGE:C,CXX>:-ffp-contract=off;-fno-strict-aliasing>")
+    if(TMNT_KEEP_VOLATILE)
+        target_compile_definitions(${_t} PRIVATE TMNT_KEEP_VOLATILE)
+    endif()
+endforeach()
 # TMNT_SWITCH_LTO (switch/build.sh: TMNT_LTO=ON): GCC link-time optimisation, from hcu-switch's HCU_SWITCH_LTO. The
 # game code, the app, the GPU plugin and the SDK runtime become one program at the link. The guest code gets
 # -ffp-contract=off (a guest fmul + fadd rounds twice, as on the Xenon) and -fno-strict-aliasing (guest memory is read
