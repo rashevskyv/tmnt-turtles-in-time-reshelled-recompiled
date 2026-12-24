@@ -89,6 +89,7 @@ target_sources(tmnt PRIVATE
     ${TMNT_SWITCH_HOST}/nx_glyphs.cpp
     ${TMNT_SWITCH_HOST}/frame_recorder.cpp
     ${TMNT_SWITCH_HOST}/membench_nx.cpp
+    ${TMNT_SWITCH_HOST}/guest_times_nx.cpp
     ${TMNT_SWITCH_HOST}/switch_compat.c
 )
 set(TMNT_VERSION "0.0.unknown" CACHE STRING "NACP display version, from git (switch/build.sh)")

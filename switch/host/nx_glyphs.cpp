@@ -1,5 +1,5 @@
-// Button glyphs for the Switch's button positions. The pad maps by position (Switch B = 360 A, A = B,
-// Y = X, X = Y), so the game's A/B and X/Y glyphs are swapped in the menu bundles as the game unpacks them
+// Button glyphs for the Switch's button positions. A and B map by name since 0.118; Y and X map by position (Switch
+// Y = 360 X, X = Y), so the game's X/Y glyphs are swapped in the menu bundles as the game unpacks them
 // (fire_menu_hook.cpp): the game data on the card stays untouched.
 // The glyph texture keys (from the game's ps3_button_swap.swp) occur only in the menu bundles f88d0000.bin and
 // f88d0002.bin of TMNT.bf, inside their LZO data: no read of TMNT.bf holds them (consoles 0.56-0.104 swapped nothing
@@ -20,7 +20,6 @@ struct Pair {
   uint32_t a, b;
 };
 const Pair kSwap[] = {
-    {0x5040201Cu, 0x50401FD9u},  // A <-> B
     {0x504021C8u, 0x504021C5u},  // X <-> Y
 };
 
@@ -49,7 +48,6 @@ extern "C" void rex_nx_swap_menu_glyphs(uint8_t* data, size_t size) {
       break;
     }
   }
-  std::printf("[nx] glyphs: %d A/B X/Y texture references swapped in the menu bundle of %zu bytes "
-              "(expected 47 in 19784989 bytes, 28 in 15331229 bytes)\n", swapped, size);
+  std::printf("[nx] glyphs: %d X/Y texture references swapped in the menu bundle of %zu bytes\n", swapped, size);
   std::fflush(stdout);
 }

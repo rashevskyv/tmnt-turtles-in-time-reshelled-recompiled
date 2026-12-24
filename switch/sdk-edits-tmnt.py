@@ -63,4 +63,67 @@ edit('src/audio/audio_system.cpp', [
      '#else' + NL + '#include <SDL3/SDL_timer.h>' + NL + '#endif' + NL),
 ])
 
+# Guest addresses without a table load in front of every access (0.118). sdk-edits.py folds the 0xC0/0xE0/0x90/0x7F
+# views with rex_nx_offsets.v[a >> 24], so each guest load waited for one more load (about 7 more cycles on the
+# Cortex-A57, in every pointer chase) and each store did the same plus the dirty-page test. Now a predicted branch on
+# the top four address bits skips both for the common ranges, and an access through r1 (the guest stack,
+# 0x70000000-0x7EFFFFFF: never folded, never marked) skips the branch too. Same results for every address.
+# The block only redefines the macros: sdk-edits.py's own text must stay, or its next run can not find its anchors.
+edit('resources/templates/codegen/pch_h.inja', [
+    ('#define REX_MEMORY_SIZE 0x100000000ull' + NL, '''#if defined(__SWITCH__)
+// "ctx.r1.u32 + 80": the macro argument's text tells a stack access at compile time.
+#define REX_NX_STACK(s) ((s)[0] == 'c' && (s)[3] == '.' && (s)[4] == 'r' && (s)[5] == '1' && (s)[6] == '.')
+// Top nibbles that may fold: 7 (only 0x7F...), 9, C-F. A store also takes the slow way for A and B (dirty pages).
+static inline __attribute__((always_inline)) u8* rex_nx_addr(u8* base, u32 a, bool stack) {
+  if (!stack && __builtin_expect((0xF280u >> (a >> 28)) & 1u, 0)) return base + a + rex_nx_host_offset(a);
+  return base + a;
+}
+static inline __attribute__((always_inline)) u8* rex_nx_store_addr(u8* base, u32 a, bool stack) {
+  if (!stack && __builtin_expect((0xFE80u >> (a >> 28)) & 1u, 0)) {
+    rex_nx_mark(a);
+    return base + a + rex_nx_host_offset(a);
+  }
+  return base + a;
+}
+template <typename T>
+static inline __attribute__((always_inline)) void rex_nx_store(u8* base, u32 a, T v, bool stack) {
+  if (!stack && __builtin_expect((0xFE80u >> (a >> 28)) & 1u, 0)) {
+    *(volatile T*)(base + a + rex_nx_host_offset(a)) = v;
+    rex_nx_mark(a);
+    return;
+  }
+  *(volatile T*)(base + a) = v;
+}
+static_assert([] {  // the nibble masks agree with the fold table
+  for (u32 i = 0; i < 256; i++)
+    if (rex_nx_offsets.v[i] && !((0xF280u >> (i >> 4)) & 1u)) return false;
+  return true;
+}());
+#undef REX_RAW_ADDR
+#undef REX_RAW_STORE_ADDR
+#undef REX_LOAD_U8
+#undef REX_LOAD_U16
+#undef REX_LOAD_U32
+#undef REX_LOAD_U64
+#undef REX_STORE_U8
+#undef REX_STORE_U16
+#undef REX_STORE_U32
+#undef REX_STORE_U64
+#define REX_RAW_ADDR(x) rex_nx_addr(base, (u32)(x), REX_NX_STACK(#x))
+#define REX_RAW_STORE_ADDR(x) rex_nx_store_addr(base, (u32)(x), REX_NX_STACK(#x))
+#define REX_LOAD_U8(x) (*(volatile u8*)REX_RAW_ADDR_S(x, #x))
+#define REX_LOAD_U16(x) __builtin_bswap16(*(volatile u16*)REX_RAW_ADDR_S(x, #x))
+#define REX_LOAD_U32(x) __builtin_bswap32(*(volatile u32*)REX_RAW_ADDR_S(x, #x))
+#define REX_LOAD_U64(x) __builtin_bswap64(*(volatile u64*)REX_RAW_ADDR_S(x, #x))
+#define REX_RAW_ADDR_S(x, s) rex_nx_addr(base, (u32)(x), REX_NX_STACK(s))
+#define REX_STORE_U8(x, y) rex_nx_store<u8>(base, (u32)(x), (y), REX_NX_STACK(#x))
+#define REX_STORE_U16(x, y) rex_nx_store<u16>(base, (u32)(x), __builtin_bswap16(y), REX_NX_STACK(#x))
+#define REX_STORE_U32(x, y) rex_nx_store<u32>(base, (u32)(x), __builtin_bswap32(y), REX_NX_STACK(#x))
+#define REX_STORE_U64(x, y) rex_nx_store<u64>(base, (u32)(x), __builtin_bswap64(y), REX_NX_STACK(#x))
+#endif
+
+#define REX_MEMORY_SIZE 0x100000000ull
+'''),
+])
+
 print('changed (tmnt):', *changed, sep=NL + '  ')

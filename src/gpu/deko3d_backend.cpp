@@ -1416,7 +1416,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     return Resolve();
   }
 
-  // The game speed: guest swaps against 60 a second. An interval counts only between two level swaps (150+ draws; a
+  // Guest swaps against the target rate (TargetFps; the game speed only without the real-time clock). An interval counts only between two level swaps (150+ draws; a
   // skipped swap takes the last drawn frame's count), so a menu or a load never enters a window of 300 swaps.
   void CountSpeed() {
     const double now = NowMs();
@@ -1426,14 +1426,14 @@ class Deko3dCommandProcessor : public CommandProcessor {
     if (level && speed_prev_level_) {
       speed_ms_ += now - speed_last_ms_;
       speed_swaps_++;
-      speed_long_ += now - speed_last_ms_ > 25.0;
+      speed_long_ += now - speed_last_ms_ > 1500.0 / TargetFps();
     }
     speed_prev_level_ = level;
     speed_last_ms_ = now;
     if (speed_swaps_ < 300) return;
-    const double pct = speed_swaps_ * 100000.0 / 60.0 / speed_ms_;
+    const double pct = speed_swaps_ * 100000.0 / TargetFps() / speed_ms_;
     if (speed_worst_ == 0 || pct < speed_worst_) speed_worst_ = pct;
-    std::printf("[speed] swap #%u, mode %s: %u level swaps in %.2f s = %.1f %% speed, %u long swaps (> 25 ms), %u frames skipped for a busy GPU; "
+    std::printf("[speed] swap #%u, mode %s: %u level swaps in %.2f s = %.1f %% of the target rate, %u long swaps (> 1.5 frames), %u frames skipped for a busy GPU; "
                 "worst window %.1f %%\n", swaps_, skip_odd_ ? "30" : "60", speed_swaps_, speed_ms_ / 1000.0, pct, speed_long_,
                 busy_skips_ - speed_busy_, speed_worst_);
     speed_ms_ = 0;
@@ -1447,10 +1447,11 @@ class Deko3dCommandProcessor : public CommandProcessor {
     // No present waits for a vblank in a skipped frame, so every swap is held to 60 a second here (console 0.53: the
     // menus ran at 120 swaps a second; 0.56's swap interval 2 lost frames to the vblank pairs). A late swap keeps up to
     // two frames of debt, which the next short frames pay back: without it every guest frame over 16.7 ms slowed the
-    // game for good, even with short frames around it.
+    // game for good, even with short frames around it. In "30" with the real-time clock: 30 a second, all drawn.
+    ReadGuestClock();
     const auto swap_at = std::chrono::steady_clock::now();
     if (swap_at < next_swap_) std::this_thread::sleep_until(next_swap_);
-    next_swap_ = std::max(swap_at - std::chrono::milliseconds(33), next_swap_) + std::chrono::microseconds(16667);
+    next_swap_ = std::max(swap_at - std::chrono::milliseconds(33), next_swap_) + std::chrono::microseconds(1000000 / TargetFps());
     // Due30's prediction: the average of the last two guest intervals (one interval's jitter drew two frames in a row).
     const double swap_now = NowMs();
     swap_dt_ms_ = swap_prev_ms_ ? (swap_now - swap_prev_ms_) / 2 : 0;
@@ -1698,13 +1699,12 @@ class Deko3dCommandProcessor : public CommandProcessor {
     hud_window_swaps_++;
     const double elapsed = std::chrono::duration<double>(now - hud_window_start_).count();
     if (elapsed >= 1.0) {
-      // Frames drawn per second, the game speed (guest frames against 60 a second: the game counts frames for its
-      // time), the main thread's busy ms per guest frame (switch_nx.cpp's busy line, its spins included) and the GPU
+      // Frames drawn per second, guest frames against the target rate (TargetFps), the main thread's busy ms per guest frame (switch_nx.cpp's busy line, its spins included) and the GPU
       // ms per drawn frame: "30 FPS 100%  CPU 18.7  GPU 26.1 MS".
       // DIAG: the dk_gpu_checkpoints file is on the card (a barrier after every draw; console 0.84 ran at 7 frames a second with it).
       const double guest_fps = (swaps_ - hud_window_guest_) / elapsed;
       std::snprintf(hud_text_, sizeof(hud_text_), "%.0f FPS %.0f%%  CPU %.1f  GPU %.1f MS%s", hud_window_swaps_ / elapsed,
-                    guest_fps / 0.6, rex_nx_main_busy_ms, gpu_frames_ ? t_gpu_ms_ / gpu_frames_ : 0.0,
+                    guest_fps * 100 / TargetFps(), rex_nx_main_busy_ms, gpu_frames_ ? t_gpu_ms_ / gpu_frames_ : 0.0,
                     gpu_checkpoints_ ? "  DIAG" : trail_ ? "  TRAIL" : "");  // TRAIL: a report per draw, the fps is a little low
       hud_window_guest_ = swaps_;
       std::sort(shown_ms_.begin(), shown_ms_.end());
@@ -1814,8 +1814,10 @@ class Deko3dCommandProcessor : public CommandProcessor {
   // both, not one the GPU has no free frame slot for (DecideFrame): the guest keeps its 60 frames a second (the command
   // processor still runs every packet: fences, write-backs, the guest's waits), so the game keeps its speed. Until 0.113
   // "60" waited for the GPU instead, and the level ran at half speed.
+  // All of this is for a guest that counts frames. With the real-time clock (ReadGuestClock) the guest makes up the time
+  // by itself, so no frame is skipped: a skipped frame costs the main thread as much as a drawn one.
   void NextFrame(bool drawn) {
-    skip_frame_ = skip_odd_ && !Due30(drawn);
+    skip_frame_ = skip_odd_ && !real_time_ && !Due30(drawn);
     busy_pending_ = !skip_frame_;
   }
   // The "30" clock (hcu-switch 582823f, ae119a3), in steps of 33.3 ms. Each drawn swap moves the due time one step on, but
@@ -1835,7 +1837,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     busy_pending_ = false;
     Frame& f = frames_[frame_];
     // A wait with a timeout also asks the GPU channel for its error; one of 0 does not (hcu-switch 0.273).
-    if (f.fenced && dkFenceWait(&f.fence, busy_run_ % 30 == 29 ? 1000000ll : 0) != DkResult_Success) {
+    if (f.fenced && !real_time_ && dkFenceWait(&f.fence, busy_run_ % 30 == 29 ? 1000000ll : 0) != DkResult_Success) {
       skip_frame_ = true;
       busy_skips_++;
       if (++busy_run_ == 120) {
@@ -1857,9 +1859,33 @@ class Deko3dCommandProcessor : public CommandProcessor {
     }
   }
 
+  // The guest's frame clock, from its memory (default.xex; checked with the disassembly and on the PC, 2026-12-24). The
+  // main loop sub_82279648 measures the real time of each frame (0x82BE2DAC, s) and sub_82278110 runs it as fixed steps
+  // (game+0x28D40, s; 0 = one step of any length), at most game+0x28D48 of them. A script can set a fixed frame time
+  // instead (0x82BE2DB0, sub_82312020). real_time_: no fixed time, and a 33 ms frame fits under the step limit.
+  void ReadGuestClock() {
+    auto u = [&](uint32_t a) { return __builtin_bswap32(*reinterpret_cast<const volatile uint32_t*>(memory_->TranslateVirtual(a))); };
+    auto fl = [&](uint32_t a) { return std::bit_cast<float>(u(a)); };
+    const uint32_t game = u(0x82AB2C24);
+    const bool in_game = game >= 0x82000000u && game < 0x82C40000u;  // a static object of the XEX
+    const float fixed = fl(0x82BE2DB0), step = in_game ? fl(game + 0x28D40) : 0;
+    const uint32_t cap = in_game ? u(game + 0x28D48) : 0;
+    const bool real = fixed == 0 && in_game && (step <= 0 || step * cap >= 0.0333f);
+    if (real != real_time_ || fixed != clock_fixed_ || step != clock_step_ || cap != clock_cap_) {
+      std::printf("[nx] guest clock from swap #%u: %s (fixed %.4f s, step %.4f s, at most %u steps; frame time %.4f s)\n", swaps_,
+                  real ? "real time" : "counts frames", fixed, step, cap, fl(0x82BE2DAC));
+      real_time_ = real;
+      clock_fixed_ = fixed;
+      clock_step_ = step;
+      clock_cap_ = cap;
+    }
+  }
+  // Guest swaps a second that IssueSwap holds the game to.
+  int TargetFps() const { return skip_odd_ && real_time_ ? 30 : 60; }
+
   // The frame-rate mode (the settings menu, nx_menu.cpp; read at start and every 60 swaps, so it switches during a run).
   // "60" = every frame the GPU has a slot for, "30" = one per 33.3 ms (NextFrame): the guest keeps 60 frames a second in
-  // both. TMNT counts frames for its game time: a 30 Hz present or 30 Hz vblanks (Castlevania's "30", console 0.50)
+  // both, or runs 30 in "30" when its clock is the real time (ReadGuestClock). When it counts frames, a 30 Hz present or 30 Hz vblanks (Castlevania's "30", console 0.50)
   // ran it at half speed.
   void ReadFpsMode() {
     if (!debug_dir_.empty() && unlink((debug_dir_ + "record_now").c_str()) == 0) rex_nx_debug_record_set(1);
@@ -3591,6 +3617,9 @@ class Deko3dCommandProcessor : public CommandProcessor {
 #endif
   bool skip_odd_ = false;   // ReadFpsMode: the 30 mode
   bool skip_frame_ = false; // this frame is not drawn (NextFrame)
+  bool real_time_ = false;  // the guest measures real time (ReadGuestClock)
+  float clock_fixed_ = 0, clock_step_ = 0;
+  uint32_t clock_cap_ = 0;
   std::unordered_set<uint64_t> ok_pairs_, skip_pairs_;  // PairKey: ran in a finished frame / skipped (dk_skip)
   uint32_t busy_run_ = 0;   // frames skipped in a row for a busy GPU
   std::chrono::steady_clock::time_point next_swap_{};  // the 60 swaps a second limiter (IssueSwap)

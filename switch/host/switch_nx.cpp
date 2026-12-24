@@ -221,6 +221,7 @@ extern "C" volatile u64 rex_nx_waited_ticks[64];
 volatile u64 rex_nx_waited_ticks[64];
 extern "C" volatile unsigned rex_nx_swaps;  // deko3d_backend.cpp: frames presented
 volatile unsigned rex_nx_swaps = 0;
+extern "C" void rex_nx_print_guest_phases(unsigned frames);  // guest_times_nx.cpp
 extern "C" volatile double rex_nx_main_busy_ms;  // the main thread's busy ms per frame of the last period (the HUD)
 volatile double rex_nx_main_busy_ms = 0;
 
@@ -639,6 +640,7 @@ void log_flush_loop(void*) {
                 static unsigned last_swaps = 0;
                 const unsigned swaps = rex_nx_swaps;
                 print_busy_profile(now - last_profile, swaps - last_swaps);
+                rex_nx_print_guest_phases(swaps - last_swaps);
                 last_swaps = swaps;
             }
             print_pc_profile();
