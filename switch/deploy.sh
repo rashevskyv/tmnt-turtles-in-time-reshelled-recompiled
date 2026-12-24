@@ -1,8 +1,8 @@
 #!/bin/bash
 # Copies the staged Switch build to the console and verifies every file by SHA-1 (run in WSL as root).
 #   switch/deploy.sh [push|clean|game|logs]   console: TMNT_FTP=ip:port (default 192.168.50.69:5000)
-# push: tmnt.nro (NACP version checked first), the deko3d marker and every staged shader, each through
-#       switch/push_verified.sh (.part upload, read-back, SHA-1, rename). Then clean.
+# push: tmnt.nro (NACP version checked first) and the deko3d marker, each through switch/push_verified.sh (.part
+#       upload, read-back, SHA-1, rename). Then clean. The shaders are inside the NRO (romfs:/shaders/).
 # clean: deletes older versions, /switch/tmnt-<number>*.nro and /switch/tmnt-<number>*/tmnt*.nro with the empty folder:
 #       a second entry in hbmenu gets started by mistake. /switch/tmnt itself is never touched.
 # game: the extracted game ($TMNT_ROOT/src/game/extracted) -> sdmc:/switch/tmnt/game/, file by file, verified.
@@ -32,12 +32,11 @@ case "${1:-push}" in
     push)
         VERSION=$(grep -o 'TMNT_VERSION "[^"]*"' "$BUILD/tmnt_version.h" | cut -d'"' -f2)
         python3 tools/nro_nacp.py "$STAGE/tmnt.nro" "$VERSION"
-        # Symbols for the crash reports and profiles of the one version on the console; no older ones are kept.
-        rm -rf switch/logs/elf && mkdir -p "switch/logs/elf/$VERSION" && cp "$BUILD/tmnt.elf" "switch/logs/elf/$VERSION/"
-        args=("$STAGE/tmnt.nro" /switch/tmnt/tmnt.nro nro "$STAGE/deko3d" /switch/tmnt/deko3d)
-        curl -s --ftp-create-dirs -Q "*MKD /switch/tmnt/shaders" "ftp://$CLX_FTP/switch/tmnt/" -o /dev/null || true
-        for f in "$STAGE"/shaders/*; do args+=("$f" "/switch/tmnt/shaders/$(basename "$f")"); done
-        bash $P "${args[@]}"
+        bash $P "$STAGE/tmnt.nro" /switch/tmnt/tmnt.nro nro "$STAGE/deko3d" /switch/tmnt/deko3d
+        # Symbols for the crash reports and profiles of the one version on the console, and its build id (the names of
+        # its logs); no older ones are kept.
+        rm -rf switch/logs/elf && mkdir -p "switch/logs/elf/$VERSION"
+        cp "$BUILD/tmnt.elf" "$BUILD/tmnt_version.h" "switch/logs/elf/$VERSION/"
         echo "pushed version $VERSION"
         clean_old
         ;;
@@ -50,9 +49,9 @@ case "${1:-push}" in
         ;;
     logs)
         mkdir -p switch/logs
-        # The game's log is tmnt_log_<build id>.txt (switch_nx.cpp open_log): the id of the local build.
-        ID=$(grep -o 'TMNT_BUILD_ID "[^"]*"' "$BUILD/tmnt_version.h" 2>/dev/null | cut -d'"' -f2 || true)
-        # No local build (no id): the newest tmnt_log_*.txt on the console, by the build time at the end of its name
+        # The game's log is tmnt_log_<build id>.txt (switch_nx.cpp open_log): the id of the pushed build.
+        ID=$(cat switch/logs/elf/*/tmnt_version.h 2>/dev/null | grep -o 'TMNT_BUILD_ID "[^"]*"' | cut -d'"' -f2 || true)
+        # No push from here (no id): the newest tmnt_log_*.txt on the console, by the build time at the end of its name
         # (<version>-<YYYYMMDDTHHMMZ>; a version sort would put 0.100 before 0.99).
         [ -n "$ID" ] || ID=$(curl -sS "ftp://$CLX_FTP/switch/tmnt/" | tr -d '\r' | awk '{print $NF}' |
             sed -n 's/^tmnt_log_\(.*-\([0-9]\{8\}T[0-9]\{4\}Z\)\)\.txt$/\2 \1/p' | sort | tail -n 1 | cut -d' ' -f2 || true)
