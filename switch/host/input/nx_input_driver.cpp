@@ -49,9 +49,10 @@ constexpr uint16_t SwapAB(uint16_t b) {
 static_assert(SwapAB(X_INPUT_GAMEPAD_A) == X_INPUT_GAMEPAD_B && SwapAB(X_INPUT_GAMEPAD_B) == X_INPUT_GAMEPAD_A &&
               SwapAB(X_INPUT_GAMEPAD_X | X_INPUT_GAMEPAD_START) == (X_INPUT_GAMEPAD_X | X_INPUT_GAMEPAD_START));
 
-// The file sdmc:/switch/tmnt/bench, "<seconds in the level> [sdmc:/path of the NRO to start after it]": the pad plays by
+// The file sdmc:/switch/tmnt/bench, "<seconds in the level> [sdmc:/path of the NRO to start after it] [more]": the pad plays by
 // itself to the first level, fights there for that long and leaves the game, so a build is measured without a person. It
 // follows the picture (draws a frame), as the PC's lvl2.sh does: the title has 45-60, the menus fewer, a level 300 or more.
+// "more" = so many further runs: the game starts itself again, and the NRO only after the last one (a test of the way out).
 struct Bench {
   bool on = false;
   uint32_t level_s = 0;
@@ -65,9 +66,15 @@ uint64_t NowMs() { return armTicksToNs(armGetSystemTick()) / 1000000ull; }
 void LoadBench() {
   FILE* fp = std::fopen("sdmc:/switch/tmnt/bench", "r");
   if (!fp) return;
-  if (std::fscanf(fp, "%u %127s", &g_bench.level_s, g_bench.next) >= 1) g_bench.on = true;
+  unsigned more = 0;
+  if (std::fscanf(fp, "%u %127s %u", &g_bench.level_s, g_bench.next, &more) >= 1) g_bench.on = true;
   std::fclose(fp);
   unlink("sdmc:/switch/tmnt/bench");  // one run: the next start by a person plays as always
+  if (more)
+    if (FILE* again = std::fopen("sdmc:/switch/tmnt/bench", "w")) {
+      std::fprintf(again, "%u %s %u\n", g_bench.level_s, g_bench.next, more - 1);
+      if (std::fclose(again) == 0) std::strcpy(g_bench.next, "sdmc:/switch/tmnt/tmnt.nro");
+    }
   g_bench.start_ms = NowMs();
   std::printf("[nx] bench: %s, %u s in the level, then %s\n", g_bench.on ? "on" : "no number in the file", g_bench.level_s,
               g_bench.next[0] ? g_bench.next : "the loader");

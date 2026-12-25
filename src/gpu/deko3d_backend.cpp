@@ -60,7 +60,6 @@
 extern "C" volatile unsigned rex_nx_swaps;     // switch_nx.cpp: the busy/frame line divides by it
 extern "C" volatile unsigned rex_nx_frame_draws;  // switch_nx.cpp: the bench's pad looks at it
 extern "C" volatile double rex_nx_main_busy_ms;  // switch_nx.cpp: the main thread's busy ms per frame
-extern "C" void rex_nx_probe_clock(int which, unsigned hz);  // switch_nx.cpp: 1 GPU, 2 memory; 0 = the game's rate again
 extern "C" volatile unsigned rex_nx_kick_max;  // switch_nx.cpp: most gpfifo entries in one GPU submit
 extern "C" void rex_nx_waited_add(unsigned long long ticks);  // switch_nx.cpp: the busy/frame line
 #include "../../switch/host/include/rex/nx_menu.h"  // switch/host/nx_menu.cpp: the settings and the overlay the present pass draws
@@ -242,6 +241,9 @@ struct HostImage {
   // Depth target: the depth resolve image with the same depth values (its content_serial then), until a depth write.
   HostImage* saved = nullptr;
   uint32_t saved_serial = 0;
+  // Depth resolve image: the depth image that holds its values. The resolve made no copy, and a fetch reads that image. The
+  // copy is made before a depth write (KeepDepth), or never when a clear of the whole target comes first (LeaveDepth).
+  HostImage* live = nullptr;
   // Last complete, aligned resolve rectangle, for composing adjacent tiled slices on fetch.
   uint32_t resolve_pitch = 0, resolve_height = 0, resolve_frame = 0, resolve_format = 0, resolve_endian = 0;
   uint32_t composed_child_serial = 0;
@@ -615,7 +617,14 @@ class Deko3dCommandProcessor : public CommandProcessor {
     Log("resolves of a whole target: %s (file dk_no_handover)", hand_over_ ? "the images change places" : "copied");
     if (access((debug_dir + "dk_full_barriers").c_str(), F_OK) == 0) to_texture_ = DkBarrier_Full;
     take_over_ = hand_over_ && access((debug_dir + "dk_no_takeover").c_str(), F_OK) != 0;
+    depth_live_ = hand_over_ && access((debug_dir + "dk_depth_copy").c_str(), F_OK) != 0;
+#ifdef TMNT_DK_GL
+    if (std::getenv("TMNT_DK_DEPTH_COPY")) depth_live_ = false;
+#endif
+    Log("depth resolves of a whole target: %s (file dk_depth_copy)", depth_live_ ? "the depth image itself is read" : "copied");
     Log("a target becomes a texture: %s barrier (file dk_full_barriers)", to_texture_ == DkBarrier_Full ? "full" : "fragment");
+    light_tiles_ = access((debug_dir + "dk_no_tiles").c_str(), F_OK) != 0;
+    Log("light passes: tiled cache %s (file dk_no_tiles)", light_tiles_ ? "on" : "off");
     probe_ = access((debug_dir + "dk_probe").c_str(), F_OK) == 0;
 #ifdef TMNT_DK_GL
     if (std::getenv("TMNT_DK_PROBE")) probe_ = true;
@@ -889,6 +898,10 @@ class Deko3dCommandProcessor : public CommandProcessor {
     }
 
     phase(1);
+    if (dc.z_enable && dc.z_write_enable) {
+      const auto it = targets_.find(TargetKey(EdramBase(regs.Get<reg::RB_DEPTH_INFO>()), EffectivePitch(regs.Get<reg::RB_SURFACE_INFO>()), true));
+      if (it != targets_.end()) KeepDepthOf(it->second);
+    }
     // Textures of the pixel shader (before the render targets: a new image is cleared on creation, which
     // rebinds the targets).
     std::string bound_textures;  // for the draw-type log below (built only when the trace or a first draw needs it)
@@ -926,7 +939,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
       if (auto it = f.texbinds.find(bind_key); it != f.texbinds.end()) {
         Frame::TexBind& c = it->second;
         HostImage* tex = c.tex;
-        bool valid = tex->guest_base == c.base && tex->width == c.width && tex->height == c.height && tex->from_resolve == c.from_resolve;
+        bool valid = !tex->live && tex->guest_base == c.base && tex->width == c.width && tex->height == c.height && tex->from_resolve == c.from_resolve;
         if (valid && tex->checked_serial != serial_) {
           if (MemoryChanged(*tex, c.base, c.split_candidate ? tex->mem_bytes : c.bytes)) valid = false; else tex->checked_serial = serial_;
         }
@@ -993,7 +1006,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
       }
       DkResHandle handle = dkMakeTextureHandle(slot, sampler);
       dkCmdBufBindTextures(cmd, DkStage_Fragment, tb.fetch_constant, &handle, 1);
-      f.texbinds[bind_key] = Frame::TexBind{tex, handle, tex->guest_base, tex->mem_bytes, tex->width, tex->height, tex->from_resolve, split_candidate};
+      if (!tex->live) f.texbinds[bind_key] = Frame::TexBind{tex, handle, tex->guest_base, tex->mem_bytes, tex->width, tex->height, tex->from_resolve, split_candidate};
       texset_key = (texset_key ^ info.memory.base_address) * 0x100000001B3ull + tb.fetch_constant;
       if (tcount < 32) tnames[tcount++] = TexName{tb.fetch_constant, info.memory.base_address, tex->width, tex->height};
     }
@@ -1045,10 +1058,10 @@ class Deko3dCommandProcessor : public CommandProcessor {
         if (!color) color = colors[i];
       }
     }
-    HostImage* depth = (dc.z_enable || dc.stencil_enable) ? TargetImage(EdramBase(depth_info), pitch, DkImageFormat_Z24S8, true) : nullptr;
+    HostImage* depth = (dc.z_enable || dc.stencil_enable) ? TargetImage(EdramBase(depth_info), pitch, DkImageFormat_Z24S8, true, sc.offset[1] + sc.extent[1]) : nullptr;
     if (depth_restore) {
       auto ci = regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
-      depth = TargetImage(EdramBase(ci), pitch, DkImageFormat_Z24S8, true);
+      depth = TargetImage(EdramBase(ci), pitch, DkImageFormat_Z24S8, true, sc.offset[1] + sc.extent[1]);
       char key[64];
       std::snprintf(key, sizeof(key), "depthrestore %u %u", EdramBase(ci), pitch);
       LogOnce(key, "depth restore: the depth image drawn into the depth target at EDRAM %u pitch %u (guest depth base %u)",
@@ -1064,6 +1077,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
       LogOnce("depthrestore same", "depth restore: the target still holds these values, nothing drawn");
       return true;
     }
+    if (depth_restore && depth) KeepDepthOf(depth);  // values of another image, or in other rows
     // Contents that went to a resolve destination (HandOver) come back before the draw, unless it overwrites them all: a
     // screen pass, or the scene's first draw into its three colour targets. Those get no clear, and what they hold from the
     // frame before is never needed: with the console's EDRAM size this memory belongs to other surfaces in between.
@@ -1093,7 +1107,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     if (scissor.x + scissor.width > target_w) scissor.width = scissor.x < target_w ? target_w - scissor.x : 0;
     if (scissor.y + scissor.height > target_h) scissor.height = scissor.y < target_h ? target_h - scissor.y : 0;
     DkScissor px_scissor = target.PxScissor(scissor);
-    if (probe_state_ && ProbeDraw(cmd, ps->ucode_data_hash(), color)) px_scissor.width = px_scissor.height = 1;
+    LightTiles(cmd, ps->ucode_data_hash());
     dkCmdBufSetScissors(cmd, 0, &px_scissor, 1);
 
     // Fixed-function state.
@@ -1190,7 +1204,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
       LogOnce("depthrestore stencil", "depth restore: stencil bit 0 set on every restored pixel (the saved stencil is not kept)");
     }
     dkCmdBufBindDepthStencilState(cmd, &ds);
-    if (ds.depthWriteEnable) depth->saved = nullptr;
+    if (depth_restore || (dc.z_enable && dc.z_write_enable)) depth->saved = nullptr;  // KeepDepthOf came first
 
     if (!skip_pairs_.empty() && skip_pairs_.count(PairKey({vs->ucode_data_hash(), ps->ucode_data_hash()}))) { skipped_++; return true; }
     // The pixel shader's bool constants (the words it reads, masked by its bitmap) and the alpha test, once per
@@ -1602,7 +1616,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     // queues a GPU wait for the image's release (a vblank) before every later submit: in the old order the whole scene
     // waited behind it, so a 27 ms scene took 33 ms (console 0.110: 30 shown, the GPU 80 % busy). Now only the present
     // pass (list two; same command buffer and fence, so the frame's data stays alive) waits.
-    ProbeTiles(cmd, false);
+    Tiles(cmd, 0);
     dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
     if (f.ts_off != UINT32_MAX) dkCmdBufReportCounter(cmd, DkCounter_Timestamp, f.data.gpu + f.ts_off + 16);
     if (dkQueueIsInErrorState(queue_)) DumpFencedFrames("queue in error state before the scene submit");
@@ -2257,11 +2271,9 @@ class Deko3dCommandProcessor : public CommandProcessor {
   // level frames: as usual, state 1, as usual, state 2, ... A state's window is compared with the two usual ones next to it,
   // so a scene that changes slowly cancels out. The frames at both ends of a window do not count: up to three frames are on
   // their way when the state changes. Every other wrong picture in such a run is the probe's.
-  enum Probe : uint32_t { kPUsual, kPGpuClock, kPMemClock, kPTiledAll, kPTiledLight, kPNoBarrier, kPNoAmbient, kPNoShadow, kPNoLights, kPNoScene, kPCount };
-  static constexpr const char* kProbeNames[kPCount] = {"as usual", "GPU 614 MHz instead of 768", "memory 1331 MHz instead of 1600", "tiled cache 64x64, whole frame",
-                                                       "tiled cache 64x64, light passes", "no barrier before a target is read", "without PS B1581472 (ambient)",
-                                                       "without PS 50E37CF2 at 1280x720 (shadow filter)", "without PS 6E31337F, 679C6505, A2A58CC8 (lights)",
-                                                       "without PS 855F7FF8 (scene)"};
+  enum Probe : uint32_t { kPUsual, kPNoTiles, kPTile32, kPTile128, kPTile256, kPTileDeferred, kPCount };
+  static constexpr const char* kProbeNames[kPCount] = {"as usual (tiled cache 64x64, light passes)", "no tiled cache", "tiles 32x32", "tiles 128x128", "tiles 256x256",
+                                                       "tiles 64x64 from the first deferred pass on"};
   static constexpr uint32_t kProbeFrames = 14;
   void ProbeFrame(Frame& f) {
     f.probe_slot = UINT32_MAX;
@@ -2272,40 +2284,25 @@ class Deko3dCommandProcessor : public CommandProcessor {
       if (slot & 1) state = 1 + (slot / 2) % (kPCount - 1);
       if (pos >= 4 && pos < kProbeFrames - 2) f.probe_slot = slot;
     }
-    if (state != probe_state_) {
-#ifndef TMNT_DK_GL
-      if (state == kPGpuClock || probe_state_ == kPGpuClock) rex_nx_probe_clock(1, state == kPGpuClock ? 614400000 : 0);
-      if (state == kPMemClock || probe_state_ == kPMemClock) rex_nx_probe_clock(2, state == kPMemClock ? 1331200000 : 0);
-#endif
-      to_texture_probe_ = state == kPNoBarrier;
-      probe_state_ = state;
-    }
-    if (state == kPTiledAll) ProbeTiles(f.cmdbuf, true);
+    probe_state_ = state;
   }
-  void ProbeTiles(DkCmdBuf cmd, bool on) {
-    if (on == probe_tiled_) return;
-    probe_tiled_ = on;
+
+  // The light passes (PS 6E31337F, 679C6505, A2A58CC8) draw one light after the other into one target and read the same
+  // screen-sized textures. With the tiled cache the GPU does them tile by tile, and what they read stays in its cache:
+  // 0.51 ms a frame less on the console (dk_probe, 2026-12-25). Size 0 = off. Off for good: file dk_no_tiles.
+  void Tiles(DkCmdBuf cmd, uint32_t size) {
+    if (size == tiles_) return;
 #ifndef TMNT_DK_GL
-    if (on) dkCmdBufSetTileSize(cmd, 64, 64);
-    else dkCmdBufTiledCacheOp(cmd, DkTiledCacheOp_Flush);
-    dkCmdBufTiledCacheOp(cmd, on ? DkTiledCacheOp_Enable : DkTiledCacheOp_Disable);
+    if (tiles_) dkCmdBufTiledCacheOp(cmd, DkTiledCacheOp_Flush);
+    if (size) dkCmdBufSetTileSize(cmd, size, size);
+    if (!size != !tiles_) dkCmdBufTiledCacheOp(cmd, size ? DkTiledCacheOp_Enable : DkTiledCacheOp_Disable);
 #endif
+    tiles_ = size;
   }
-  // Before a draw of the pixel shader: true = this state leaves its pixels out (the draw itself stays, so everything around
-  // it does the same work).
-  bool ProbeDraw(DkCmdBuf cmd, uint64_t ps, const HostImage* color) {
-    const bool lights = ps == 0x6E31337F0388ED0Bull || ps == 0x679C6505A95966EFull || ps == 0xA2A58CC8B2938BB8ull;
-    switch (probe_state_) {
-      case kPTiledLight:
-        if (ps == 0x6E31337F0388ED0Bull) ProbeTiles(cmd, true);
-        else if (ps == 0x33B16127B4C6FDD8ull) ProbeTiles(cmd, false);
-        return false;
-      case kPNoAmbient: return ps == 0xB1581472F8E5082Bull;
-      case kPNoShadow: return ps == 0x50E37CF263DBED92ull && color && color->width >= 1280;
-      case kPNoLights: return lights;
-      case kPNoScene: return ps == 0x855F7FF8B200E28Bull;
-      default: return false;
-    }
+  void LightTiles(DkCmdBuf cmd, uint64_t ps) {
+    static constexpr uint32_t kSizes[kPCount] = {64, 0, 32, 128, 256, 64};
+    if (ps == 0x33B16127B4C6FDD8ull) Tiles(cmd, 0);
+    else if (light_tiles_ && ps == (probe_state_ == kPTileDeferred ? 0x6255201FC3BDEA69ull : 0x6E31337F0388ED0Bull)) Tiles(cmd, kSizes[probe_state_]);
   }
   void ProbeCount(uint32_t slot, double ms) {
     if (slot != probe_slot_) {
@@ -2341,7 +2338,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
   }
   struct ProbeSum { uint32_t n = 0; double d = 0, dd = 0, usual = 0; };
   ProbeSum probe_sums_[kPCount];
-  bool probe_ = false, probe_tiled_ = false, to_texture_probe_ = false;
+  bool probe_ = false, light_tiles_ = true, depth_live_ = true;
+  uint32_t tiles_ = 0;
   uint32_t probe_tick_ = 0, probe_state_ = 0, probe_slot_ = UINT32_MAX, probe_n_ = 0, probe_round_ = 0;
   double probe_sum_ = 0, probe_last_[2] = {};
 
@@ -2463,6 +2461,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     if (!img || img->is_depth) return;
     if (img->target) TakeBack(img->target, false);
     if (img->copy) TakeBack(img, true);  // only the link
+    DropLive(img);
     img->guest_base = 0;  // the frame's cached texture binds (Frame::TexBind) of this image are stale now
     free_images_.push_back(img);
   }
@@ -2485,6 +2484,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
           r->scaled == scaled) {
         free_images_.erase(free_images_.begin() + i);
         r->from_resolve = r->gone = false;
+        r->saved = r->live = nullptr;
         r->rb_swapped = false;
         r->depth_resolve = false;
         r->content_serial = 0;
@@ -2572,9 +2572,9 @@ class Deko3dCommandProcessor : public CommandProcessor {
     if (rows > kMaxTargetHeight) rows = kMaxTargetHeight;
     if (rows < 16) rows = 16;
     if (old && rows <= old->height) return old;
-    // A colour target starts with the rows that are drawn, the size of its resolve destination: the two images can change
-    // places (HandOver). It gets all its rows when something reaches below.
-    if (hand_over_ && !is_depth && !old && need_rows >= 16 && need_rows < rows) rows = need_rows;
+    // A target starts with the rows that are drawn, the size of its resolve destination: the two images can change places
+    // (HandOver, LeaveDepth). It gets all its rows when something reaches below.
+    if ((is_depth ? depth_live_ : hand_over_) && !old && need_rows >= 16 && need_rows < rows) rows = need_rows;
     // Depth targets get the hardware Z compression (deko3d pickImageMemoryKind: Z24S8 -> NvKind_Z24S8_2CZ, which
     // needs block-linear tiling and an Image memblock: the image pool has both and already hosts the compressed
     // swapchain). No CopyImage takes a depth target; ResolveDepth samples it, which the kind allows (renut §13/§16).
@@ -2589,7 +2589,10 @@ class Deko3dCommandProcessor : public CommandProcessor {
     img->edram_pitch = pitch;
     targets_[key] = img;
     ClearNewImage(img);
-    if (old) {
+    if (old && is_depth) {
+      KeepDepthOf(old);
+      Log("depth target: EDRAM base %u pitch %u gets more rows, what it held is lost once", edram_base, pitch);  // no CopyImage for depth
+    } else if (old) {
       CopyImage(frames_[frame_], old->copy ? *old->copy : *old, *img, old->width, old->height);
       Checkpoint(frames_[frame_], "grow EDRAM %u %ux%u -> %u rows", edram_base, old->width, old->height, img->height);
       RecycleImage(old);
@@ -2639,7 +2642,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     image->guest_base = 0;  // the frame's cached texture binds (Frame::TexBind) of this image are stale now
     image->from_resolve = image->rb_swapped = image->depth_resolve = image->reversed_channels = image->gone = false;
     image->content_serial = 0;
-    dkCmdBufBarrier(f.cmdbuf, to_texture_probe_ ? DkBarrier_None : to_texture_, DkInvalidateFlags_Image);
+    dkCmdBufBarrier(f.cmdbuf, to_texture_, DkInvalidateFlags_Image);
   }
 
   // The PC test host: an image whose contents nobody may use any more shows magenta (TMNT_DK_MAGENTA=1).
@@ -2686,6 +2689,35 @@ class Deko3dCommandProcessor : public CommandProcessor {
     Checkpoint(f, "take over %08X as EDRAM %u %ux%u", t->guest_base, from->edram_base, from->width, from->height);
     LogOnce("takeover", "colour restore of EDRAM %u from %08X: the images change places", from->edram_base, t->guest_base);
     return true;
+  }
+
+  // ----- depth resolves without a copy (HostImage::live) ---
+  // The scene's depth resolve cost 0.45 ms a frame on the console, and what it wrote has no compression.
+  void DropLive(HostImage* image) {
+    if (image->live && !image->live->edram_pitch) free_images_.push_back(image->live);  // no target any more
+    image->live = nullptr;
+  }
+  void KeepDepth(HostImage* image) {
+    if (!image->live) return;
+    CopyDepth(frames_[frame_], image->live, image, 0, 0, 0, 0, image->width, image->height);
+    DropLive(image);
+    char key[40];
+    std::snprintf(key, sizeof(key), "keepdepth %08X", image->guest_base);
+    LogOnce(key, "depth resolve image %08X: copied late, its target is written again", image->guest_base);
+  }
+  void KeepDepthOf(HostImage* target) {
+    if (target->saved && target->saved->live == target) KeepDepth(target->saved);
+  }
+  // Before a clear of all of the target: the resolve image keeps the depth image, the target goes on in another one.
+  void LeaveDepth(HostImage*& target) {
+    if (!target->saved || target->saved->live != target) return;
+    HostImage* const next = CreateImage(target->width, target->height, target->format, target->flags, true, target->scaled);
+    if (!next) { KeepDepthOf(target); return; }
+    next->edram_base = target->edram_base;
+    next->edram_pitch = target->edram_pitch;
+    targets_[TargetKey(next->edram_base, next->edram_pitch, true)] = next;
+    target->edram_base = target->edram_pitch = 0;
+    target = next;
   }
 
   void ReadOfGone(HostImage& image, const DkShaderObj& ps) {
@@ -2847,6 +2879,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
       row += rows;
     }
     if (!count || newest == parent.composed_child_serial) return;
+    KeepDepth(&parent);
+    for (uint32_t i = 0; i < count; i++) KeepDepth(parts[i].img);
     dkCmdBufBarrier(f.cmdbuf, DkBarrier_Full, DkInvalidateFlags_Image);
     for (uint32_t i = 0; i < count; i++) {
       DkImageView sv, dv;
@@ -2952,6 +2986,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
         width = std::max(width, img->width);
         height = std::max(height, img->height);
       }
+      KeepDepth(img);
       HostImage* resized = CreateImage(width, height, img->format, flags, false, img->scaled);
       if (!resized) return at_least ? img : nullptr;
       if (!img->from_resolve) {
@@ -3369,6 +3404,11 @@ class Deko3dCommandProcessor : public CommandProcessor {
   }
 
   uint32_t DescriptorFor(Frame& f, HostImage* img, uint32_t swizzle) {
+    if (img->live) {  // the depth image: the value in red, as the R32F copy has it (0, 0, 1 in the others)
+      auto c = [&](uint32_t i) { const uint32_t v = (swizzle >> (3 * i)) & 7; return (v == 1 || v == 2 ? 4u : v == 3 ? 5u : v) << (3 * i); };
+      if (swizzle) swizzle = c(0) | c(1) | c(2) | c(3);
+      img = img->live;
+    }
     uint64_t key = uint64_t(reinterpret_cast<uintptr_t>(img)) ^ (uint64_t(swizzle) << 48);
     auto it = f.descriptors.find(key);
     if (it != f.descriptors.end()) return it->second;
@@ -3656,16 +3696,20 @@ class Deko3dCommandProcessor : public CommandProcessor {
       HostImage* depth_img = nullptr;
       if (mode == xenos::EdramMode::kColorDepth) {
         color_img = TargetImage(EdramBase(color_info), pitch, ColorTargetFormatOf(color_info.color_format), false, sc.y + sc.height);
-        depth_img = TargetImage(EdramBase(depth_info), pitch, DkImageFormat_Z24S8, true);
+        depth_img = TargetImage(EdramBase(depth_info), pitch, DkImageFormat_Z24S8, true, sc.y + sc.height);
       } else if (mode == xenos::EdramMode::kDepthOnly) {
         // Depth-only through the alias: the XDK fills a color surface's EDRAM this way too.
         // With an image of each kind at this base the clear cannot tell which one the guest means: both get it, as in EDRAM.
         const uint64_t key = (uint64_t(EdramBase(depth_info)) << 32) | (uint64_t(pitch) << 1);
         auto it = targets_.find(key);
         if (it != targets_.end()) color_img = it->second;
-        if (!color_img || targets_.count(key | 1)) depth_img = TargetImage(EdramBase(depth_info), pitch, DkImageFormat_Z24S8, true);
+        if (!color_img || targets_.count(key | 1)) depth_img = TargetImage(EdramBase(depth_info), pitch, DkImageFormat_Z24S8, true, sc.y + sc.height);
       }
       if (!color_img && !depth_img) continue;
+      if (depth_img) {
+        if (stencil_mask == 0xFF && !sc.x && !sc.y && sc.width >= depth_img->width && sc.height >= depth_img->height) LeaveDepth(depth_img);
+        else KeepDepthOf(depth_img);
+      }
       BindTargets(cmd, color_img, depth_img, color_img && !sc.x && !sc.y && sc.width >= color_img->width && sc.height >= color_img->height);
       uint32_t w = color_img ? color_img->width : depth_img->width, h = color_img ? color_img->height : depth_img->height;
       if (sc.x >= w || sc.y >= h) continue;
@@ -3692,52 +3736,14 @@ class Deko3dCommandProcessor : public CommandProcessor {
     return true;
   }
 
-  // A depth resolve. The lighting shaders sample the scene depth as a k_24_8_FLOAT texture (fetch 15; Eden 0.73:
-  // every lighting draw was skipped for that texture). The host depth value is the guest's (the viewport keeps the
-  // guest depth range), so the texture is an R32F image holding it in red. The copy engine cannot turn depth into
-  // colour: a fullscreen draw (present.vert + depthcopy.frag) does. Every draw binds its whole state again, so
-  // nothing is restored here.
-  void ResolveDepth(Frame& f, const draw_util::ResolveInfo& info) {
+  // The values of the depth image `src`, x,y w x h, into the R32F image at dx,top. The copy engine cannot turn depth into
+  // colour: a fullscreen draw (present.vert + depthcopy.frag) does. Every draw binds its whole state again, so nothing is
+  // restored here.
+  bool CopyDepth(Frame& f, HostImage* src, HostImage* image, uint32_t x, uint32_t y, uint32_t dx, uint32_t top, uint32_t w, uint32_t h) {
     DkCmdBuf cmd = f.cmdbuf;
-    const uint32_t src_pitch = info.depth_edram_info.pitch_tiles * 80;
-    const uint32_t edram_base = ResolveBase(EdramBase(register_file_->Get<reg::RB_DEPTH_INFO>()), info.depth_edram_info.base_tiles);
-    uint32_t x = info.coordinate_info.edram_offset_x_div_8 * 8, y = info.coordinate_info.edram_offset_y_div_8 * 8;
-    uint32_t w = info.coordinate_info.width_div_8 * 8, h = info.height_div_8 * 8;
-    const uint32_t dest_pitch = info.copy_dest_coordinate_info.pitch_aligned_div_32 * 32;
-    const uint32_t dest_height = info.copy_dest_coordinate_info.height_aligned_div_32 * 32;
-    const uint32_t dx = info.copy_dest_coordinate_info.offset_x_div_8 * 8, dy = info.copy_dest_coordinate_info.offset_y_div_8 * 8;
-    {
-      char key[96];
-      std::snprintf(key, sizeof(key), "depthresolve %u %u %u %u %u %u %08X %u %u", edram_base, src_pitch, x, y, w, h,
-                    info.copy_dest_base, dx, dy);
-      LogOnce(key, "depth resolve EDRAM %u format %u pitch %u rect %u,%u %ux%u -> %08X at %u,%u (dest format %u endian %u pitch %u rows %u)%s",
-              edram_base, uint32_t(info.depth_edram_info.format), src_pitch, x, y, w, h, info.copy_dest_base, dx, dy,
-              uint32_t(info.copy_dest_info.copy_dest_format), uint32_t(info.copy_dest_info.copy_dest_endian), dest_pitch, dest_height,
-              depth_fs_ && present_vs_ ? "" : " ignored: no depthcopy shader");
-    }
-    if (!depth_fs_ || !present_vs_) return;
-    HostImage* src = TargetImage(edram_base, src_pitch, DkImageFormat_Z24S8, true);
-    if (!src) return;
-    HostImage* dst = GuestImage(f, info.copy_dest_base, dx + w, dy + h, DkImageFormat_R32_Float, true, 0, 0, src->scaled);
-    if (!dst) return;
-    dst->from_resolve = true;
-    dst->rb_swapped = false;
-    dst->depth_resolve = true;
-    dst->content_serial = serial_;
-    dst->resolve_pitch = dst->resolve_height = dst->composed_child_serial = 0;
-    dst->mem_bytes = dest_pitch * dest_height * 4;
-    dst->mem_hash = HashMemory(info.copy_dest_base, dst->mem_bytes);
-    if (x + w > src->width) w = x < src->width ? src->width - x : 0;
-    if (y + h > src->height) h = y < src->height ? src->height - y : 0;
-    if (dx + w > dst->width) w = dx < dst->width ? dst->width - dx : 0;
-    if (dy + h > dst->height) h = dy < dst->height ? dst->height - dy : 0;
-    HostImage* const atlas = !dx && !dy && w == dst->width && dest_pitch == w ? AtlasOf(*dst, h) : nullptr;
-    HostImage* const image = atlas ? atlas : dst;
-    const uint32_t top = atlas ? dst->atlas_row : dy;
-    const uint32_t slot = w && h ? DescriptorFor(f, src, 0) : UINT32_MAX;
-    if (slot == UINT32_MAX) return;
-    dst->gone = atlas != nullptr;
-    dkCmdBufBarrier(cmd, to_texture_probe_ ? DkBarrier_None : to_texture_, DkInvalidateFlags_Image);
+    const uint32_t slot = DescriptorFor(f, src, 0);
+    if (slot == UINT32_MAX) return false;
+    dkCmdBufBarrier(cmd, to_texture_, DkInvalidateFlags_Image);
     BindTargets(cmd, image, nullptr);
     // The triangle's uv spans the viewport: the whole source image, placed so that source x,y lands on dx,top.
     const float px = src->scaled ? 0.75f : 1.0f;
@@ -3768,10 +3774,64 @@ class Deko3dCommandProcessor : public CommandProcessor {
     DkResHandle handle = dkMakeTextureHandle(slot, clamp);  // nearest
     dkCmdBufBindTextures(cmd, DkStage_Fragment, 0, &handle, 1);
     dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
-    Checkpoint(f, "depth resolve EDRAM %u %ux%u rect %u,%u %ux%u -> %08X %ux%u at %u,%u", edram_base, src->width,
+    Checkpoint(f, "depth resolve EDRAM %u %ux%u rect %u,%u %ux%u -> %08X %ux%u at %u,%u", src->edram_base, src->width,
                src->height, x, y, w, h, image->guest_base, image->width, image->height, dx, top);
-    dkCmdBufBarrier(cmd, to_texture_probe_ ? DkBarrier_None : to_texture_, DkInvalidateFlags_Image);
-    if (!atlas && !x && !y && !dx && !dy && w == dst->width && h == dst->height) src->saved = dst, src->saved_serial = serial_;  // DepthIsSaved
+    dkCmdBufBarrier(cmd, to_texture_, DkInvalidateFlags_Image);
+    return true;
+  }
+
+  // A depth resolve. The lighting shaders sample the scene depth as a k_24_8_FLOAT texture (fetch 15; Eden 0.73:
+  // every lighting draw was skipped for that texture). The host depth value is the guest's (the viewport keeps the
+  // guest depth range), so the texture is that depth image itself (HostImage::live) or an R32F copy with it in red.
+  void ResolveDepth(Frame& f, const draw_util::ResolveInfo& info) {
+    DkCmdBuf cmd = f.cmdbuf;
+    const uint32_t src_pitch = info.depth_edram_info.pitch_tiles * 80;
+    const uint32_t edram_base = ResolveBase(EdramBase(register_file_->Get<reg::RB_DEPTH_INFO>()), info.depth_edram_info.base_tiles);
+    uint32_t x = info.coordinate_info.edram_offset_x_div_8 * 8, y = info.coordinate_info.edram_offset_y_div_8 * 8;
+    uint32_t w = info.coordinate_info.width_div_8 * 8, h = info.height_div_8 * 8;
+    const uint32_t dest_pitch = info.copy_dest_coordinate_info.pitch_aligned_div_32 * 32;
+    const uint32_t dest_height = info.copy_dest_coordinate_info.height_aligned_div_32 * 32;
+    const uint32_t dx = info.copy_dest_coordinate_info.offset_x_div_8 * 8, dy = info.copy_dest_coordinate_info.offset_y_div_8 * 8;
+    {
+      char key[96];
+      std::snprintf(key, sizeof(key), "depthresolve %u %u %u %u %u %u %08X %u %u", edram_base, src_pitch, x, y, w, h,
+                    info.copy_dest_base, dx, dy);
+      LogOnce(key, "depth resolve EDRAM %u format %u pitch %u rect %u,%u %ux%u -> %08X at %u,%u (dest format %u endian %u pitch %u rows %u)%s",
+              edram_base, uint32_t(info.depth_edram_info.format), src_pitch, x, y, w, h, info.copy_dest_base, dx, dy,
+              uint32_t(info.copy_dest_info.copy_dest_format), uint32_t(info.copy_dest_info.copy_dest_endian), dest_pitch, dest_height,
+              depth_fs_ && present_vs_ ? "" : " ignored: no depthcopy shader");
+    }
+    if (!depth_fs_ || !present_vs_) return;
+    HostImage* src = TargetImage(edram_base, src_pitch, DkImageFormat_Z24S8, true, y + h);
+    if (!src) return;
+    HostImage* dst = GuestImage(f, info.copy_dest_base, dx + w, dy + h, DkImageFormat_R32_Float, true, 0, 0, src->scaled);
+    if (!dst) return;
+    dst->from_resolve = true;
+    dst->rb_swapped = false;
+    dst->depth_resolve = true;
+    dst->content_serial = serial_;
+    dst->resolve_pitch = dst->resolve_height = dst->composed_child_serial = 0;
+    dst->mem_bytes = dest_pitch * dest_height * 4;
+    dst->mem_hash = HashMemory(info.copy_dest_base, dst->mem_bytes);
+    if (x + w > src->width) w = x < src->width ? src->width - x : 0;
+    if (y + h > src->height) h = y < src->height ? src->height - y : 0;
+    if (dx + w > dst->width) w = dx < dst->width ? dst->width - dx : 0;
+    if (dy + h > dst->height) h = dy < dst->height ? dst->height - dy : 0;
+    HostImage* const atlas = !dx && !dy && w == dst->width && dest_pitch == w ? AtlasOf(*dst, h) : nullptr;
+    HostImage* const image = atlas ? atlas : dst;
+    const uint32_t top = atlas ? dst->atlas_row : dy;
+    if (!w || !h) return;
+    const bool whole = !atlas && !x && !y && !dx && !dy && w == dst->width && h == dst->height;
+    if (whole || atlas) DropLive(dst);
+    if (!whole) KeepDepth(image);
+    if (whole && src->saved != dst) KeepDepthOf(src);
+    if (whole && depth_live_ && w == src->width && h == src->height) {
+      dst->live = src;
+      dkCmdBufBarrier(cmd, to_texture_, DkInvalidateFlags_Image);
+      Checkpoint(f, "depth hand over EDRAM %u %ux%u -> %08X", edram_base, w, h, dst->guest_base);
+    } else if (!CopyDepth(f, src, image, x, y, dx, top, w, h)) return;
+    dst->gone = atlas != nullptr;
+    if (whole) src->saved = dst, src->saved_serial = serial_;  // DepthIsSaved
     if (!dx && !dy && w == dest_pitch && !(w & 31)) {
       dst->resolve_pitch = dest_pitch;
       dst->resolve_height = h;

@@ -7,6 +7,7 @@
 #include <cstring>
 #include <exception>
 #include <iterator>
+#include <malloc.h>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -162,22 +163,6 @@ void keep_clocks() {
     }
 }
 
-// The renderer's probe (dk_probe): a LOWER rate for a moment, 0 = the game's own again. `set` = 0 keeps keep_clocks away.
-void probe_clock(int which, u32 hz) {
-    static u32 kept[std::size(clocks)] = {};
-    Clock& clock = clocks[which];
-    if (!clock.open || (hz && (clock.set == 0 || hz >= clock.set)) || (!hz && !kept[which])) {
-        return;
-    }
-    if (hz) kept[which] = clock.set, clock.set = 0;
-    const Result rc = clkrstSetClockRate(&clock.session, hz ? hz : kept[which]);
-    if (!hz) clock.set = kept[which], kept[which] = 0;
-    static int logged = 0;
-    u32 now = 0;
-    clkrstGetClockRate(&clock.session, &now);
-    if (logged++ < 8) std::printf("[clock] probe: %s now %u MHz, result %X\n", clock.name, now / 1000000, rc);
-}
-
 void restore_clocks() {
     if (!clkrst_up) {
         return;
@@ -208,13 +193,69 @@ Thread* main_thread = nullptr;
 std::atomic<const char*> exit_request{nullptr};
 std::atomic<bool> exit_claimed{false};
 
+Thread exit_watch;
+std::atomic<bool> exit_done{false};
+u64 exit_start = 0;
+
+// How many more threads this process may have, and one log line. Every way out to hbloader leaves its paused threads in
+// the process, and the next program there (the Hub, the next game) has to live with the rest.
+int thread_room(const char* when) {
+    u64 limit = INVALID_HANDLE;
+    s64 now = 0, most = 0;
+    if (!envIsSyscallHinted(0x30) || !envIsSyscallHinted(0x31) || R_FAILED(svcGetInfo(&limit, InfoType_ResourceLimit, INVALID_HANDLE, 0)))
+        return INT32_MAX;
+    const bool known = R_SUCCEEDED(svcGetResourceLimitCurrentValue(&now, limit, LimitableResource_Threads)) &&
+                       R_SUCCEEDED(svcGetResourceLimitLimitValue(&most, limit, LimitableResource_Threads));
+    svcCloseHandle(limit);
+    std::printf("[nx] %s: %d of %d threads in this process\n", when, int(now), int(most));
+    return known ? int(most - now) : INT32_MAX;
+}
+
+// The log's last line: the game's part of the way out is done. fs alone, with a session of its own: the C library's file
+// locks may belong to a paused thread.
+void log_exit_done() {
+    char line[96];
+    const int length = std::snprintf(line, sizeof(line), "[nx] exit: the services are closed after %u ms, hbloader goes on\n",
+                                     unsigned(armTicksToNs(armGetSystemTick() - exit_start) / 1000000));
+    FsFileSystem sd;
+    FsFile file;
+    s64 size;
+    if (R_FAILED(smInitialize())) return;
+    if (R_SUCCEEDED(fsInitialize())) {
+        if (R_SUCCEEDED(fsOpenSdCardFileSystem(&sd))) {
+            if (R_SUCCEEDED(fsFsOpenFile(&sd, "/switch/tmnt/tmnt_log_" TMNT_BUILD_ID ".txt", FsOpenMode_Write | FsOpenMode_Append, &file))) {
+                if (R_SUCCEEDED(fsFileGetSize(&file, &size))) fsFileWrite(&file, size, line, length, FsWriteOption_Flush);
+                fsFileClose(&file);
+            }
+            fsFsClose(&sd);
+        }
+        fsExit();
+    }
+    smExit();
+}
+
 // The way back to hbloader, after libnx's exit has closed the window, hid, the applet and fs: the GPU's nvdrv session
 // (its mappings and the 32 MB transfer memory in the heap) and audout go too, as hbloader loads hbmenu into this
 // process and its heap. A service exit is a no-op once its count is 0.
 [[noreturn]] void return_to_loader(int rc) {
     for (int i = 0; i < 8; i++) nvExit();
     for (int i = 0; i < 8; i++) audoutExit();
+    log_exit_done();
+    exit_done = true;
+    threadWaitForExit(&exit_watch);  // its code goes away with the NRO
+    threadClose(&exit_watch);
     loader_return(rc);
+}
+
+// A way out that stands still (0.154 on 2026-12-25: a black screen until the user closed the game) ends after 15 s in a
+// crash report, atmosphere/crash_reports: it has the registers and the calls of every thread.
+void exit_watch_loop(void*) {
+    for (int i = 0; i < 1500; i++) {
+        if (exit_done) return;
+        svcSleepThread(10'000'000);
+    }
+    svcBreak(BreakReason_User, 0x455849, 0);  // "EXI"
+    svcExitProcess();
 }
 
 // Per-thread CPU time (svcGetInfo ThreadTickCount) for the 2-s profile line: which thread burns the
@@ -339,8 +380,6 @@ void register_thread(Thread* thread, const char* name) {
     nx_threads_full = true;
     mutexUnlock(&nx_threads_lock);
 }
-
-extern "C" void rex_nx_probe_clock(int which, unsigned hz) { probe_clock(which, hz); }
 
 // The calling thread's slot in nx_threads, cached per thread (-1 = not a registered thread).
 extern "C" void rex_nx_waited_add(u64 ticks) {
@@ -875,6 +914,7 @@ extern "C" void userAppInit(void) {
     // The NRO is not a registered module, so an Atmosphere crash report shows its addresses without a name:
     // ELF offset = address - this base (addr2line on /root/tmnt/elf/tmnt-<version>.elf).
     std::printf("[nx] nro base 0x%llX\n", (unsigned long long)reinterpret_cast<uintptr_t>(&_start));
+    thread_room("start");
     std::printf("[nx] code: %s\n", rex_nx_code_blocks_status());
     AppletType type = appletGetAppletType();
     const bool application = type == AppletType_Application || type == AppletType_SystemApplication;
@@ -1118,14 +1158,24 @@ extern "C" [[noreturn]] void rex_nx_quick_exit(const char* why, bool to_menu) {
     }
     if (exit_claimed.exchange(true))
         for (;;) svcSleepThread(INT64_MAX);  // another thread is on its way out
-    bool to_loader = to_menu && loader_return && threadGetSelf() == main_thread && !nx_threads_full;
+    exit_start = armGetSystemTick();
+    // Less room than a game needs: the HOME menu, so the next start gets a new process.
+    const bool room = thread_room("exit") >= 40;
+    bool to_loader = to_menu && loader_return && threadGetSelf() == main_thread && !nx_threads_full && room;
     std::printf("[nx] exit: %s: the other threads are paused, then libnx's exit to %s\n", why,
                 to_loader ? "hbloader (hbmenu)" : "the HOME menu");
     userAppExit();
+    if (R_SUCCEEDED(threadCreate(&exit_watch, exit_watch_loop, nullptr, nullptr, 0x4000, 0x20, 2))) threadStart(&exit_watch);
     const Handle self = threadGetCurHandle();
     unsigned paused = 0, failed = 0, stacks = 0;
     bool was_paused[64] = {};
+    // A paused thread keeps its locks for good, and the way out needs two of them: printf's (below) and malloc's (nvExit
+    // frees nvdrv's transfer memory). So this thread takes both first and never gives them back; they are recursive.
     mutexLock(&nx_threads_lock);
+    if (access("sdmc:/switch/tmnt/exit_nolocks", F_OK) != 0) {  // the file: the way out as it was up to 0.154, to compare
+        flockfile(stdout);
+        __malloc_lock(_REENT);
+    }
     for (NxThread& t : nx_threads) {
         if (!t.thread || t.handle == self) continue;
         // A thread that has ended fails here: its handle is closed.
