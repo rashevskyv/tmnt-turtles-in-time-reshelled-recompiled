@@ -374,6 +374,11 @@ class Translator:
         if op in ('subs', 'subsc'): return '(%s - %s)' % (a[0], a[1])
         if op == 'subs_prev': return '(%s - ps)' % a[0]
         if op == 'seqs': return 'float(%s == 0.0)' % a[0]
+        # The game's compiler makes the constants 0 and 1 as -abs(x) > 0 and abs(x) >= 0. As literals they let uam drop
+        # what hangs on them (PS 855F7FF8B200E28B, the scene: 218 -> 62 instructions). Vertex shaders keep theirs: the
+        # positions of two passes must match bit for bit, and there is nothing to win.
+        if self.stage == 'frag' and op == 'sgts' and re.fullmatch(r'\(-abs\([^()]*\)\)', a[0]): return '0.0'
+        if self.stage == 'frag' and op == 'sges' and re.fullmatch(r'abs\([^()]*\)', a[0]): return '1.0'
         if op == 'sgts': return 'float(%s > 0.0)' % a[0]
         if op == 'sges': return 'float(%s >= 0.0)' % a[0]
         if op == 'snes': return 'float(%s != 0.0)' % a[0]
@@ -805,6 +810,8 @@ class Translator:
             for k in colors if not no_color else []:
                 out.append(ind + 'oC_%d = oC%d;' % (k, k))
         out.append('}')
+        if self.uses_cube:
+            out = cube_shortcut(out)
         meta = {
             'name': self.name, 'stage': self.stage,
             'attributes': self.attrs if self.stage == 'vert' else [],
@@ -870,6 +877,56 @@ def translate_file(path):
     return glsl, meta
 
 
+def cube_shortcut(lines):
+    """A cube fetch of what the cube op made, (tc, sc) / abs(2 ma) + 1.5 and the face, unchanged, reads the direction the
+    cube op got: the fetch takes that direction itself, and uam drops the way to the face and back (PS B1581472F8E5082B:
+    270 -> 114 instructions). Follows the registers through straight code; any other write or a branch forgets them.
+    The 1.5 is a constant the shader names; xe_cube_dir counts on the same value."""
+    out, regs, vec, sca, n = [], {}, {}, {}, 0
+    for line in lines:
+        s = line.strip()
+        if m := re.fullmatch(r'vec4 (v\d+) = xe_cube\((vec3\(.*\))\);', s):
+            n += 1
+            out.append('%svec3 cube_%d = %s;' % (line[:len(line) - len(line.lstrip())], n, m[2]))
+            vec[m[1]] = [(k, n) for k in ('tc', 'sc', 'ma', 'face')]
+        elif m := re.fullmatch(r'vec4 (v\d+) = max\((r\d+)\.(\w{4}), \2\.\3\);', s):
+            vec[m[1]] = [regs.get((m[2], c)) for c in m[3]]
+        elif m := re.fullmatch(r'float (s\d+) = \(1\.0 / abs\((r\d+)\.(\w)\)\);', s):
+            t = regs.get((m[2], m[3]))
+            sca[m[1]] = ('rcp', t[1]) if t and t[0] == 'ma' else None
+        elif m := re.fullmatch(r'vec4 (v\d+) = \((r\d+)\.(\w{4}) \* (r\d+)\.(\w)\5{3} \+ c\[\d+\]\.(\w)\6{3}\);', s):
+            r = regs.get((m[4], m[5]))
+            src = [regs.get((m[2], c)) for c in m[3]]
+            vec[m[1]] = [('n' + t[0], t[1]) if t and r == ('rcp', t[1]) and t[0] in ('tc', 'sc') else None for t in src]
+        elif m := re.fullmatch(r'(r\d+)\.(\w) = (v\d+)\.(\w);', s):
+            regs[m[1], m[2]] = vec.get(m[3], [None] * 4)['xyzw'.index(m[4])]
+        elif m := re.fullmatch(r'(r\d+)\.(\w) = vec4\((s\d+)\)\.\w;', s):
+            regs[m[1], m[2]] = sca.get(m[3])
+        elif m := re.fullmatch(r'(r\d+) = (v\d+);', s):
+            regs.update(((m[1], c), t) for c, t in zip('xyzw', vec.get(m[2], [None] * 4)))
+        elif m := re.match(r'(r\d+)(?:\.(\w+))? = ', s):
+            for c in m[2] or 'xyzw':
+                regs[m[1], c] = None
+        elif re.match(r'if|for|while|case|\}|\{', s):
+            regs.clear()
+        elif m := re.search(r'xe_cube_dir\(\((r\d+)\.(\w)(\w)(\w)\)\.xyz\)', s):
+            t = [regs.get((m[1], c)) for c in m.groups()[1:]]
+            if t[0] and t == [('nsc', t[0][1]), ('ntc', t[0][1]), ('face', t[0][1])]:
+                line = line.replace(m[0], 'cube_%d' % t[0][1])
+        out.append(line)
+    return out
+
+
+def cube_shortcut_check():
+    code = ['vec4 v1 = xe_cube(vec3(r9.x, r9.y, r9.z));', 'r0 = v1;', 'vec4 v2 = max(r0.wwww, r0.wwww);',
+            'float s2 = (1.0 / abs(r0.z));', 'r6.z = v2.z;', 'r2.x = vec4(s2).x;',
+            'vec4 v3 = (r0.yxxx * r2.xxxx + c[254].zzzz);', 'r6.x = v3.x;', 'r6.y = v3.y;',
+            'vec4 t = texture(tf_1, xe_cube_dir((r6.xyz).xyz));']
+    assert cube_shortcut(code)[-1] == 'vec4 t = texture(tf_1, cube_1);'
+    for k, bad in ((9, 'r6.y = 0.0;'), (9, 'r6 = r1;'), (6, 'r2.x = r1.x;'), (2, 'r0.y = v9.y;'), (9, '}')):
+        assert cube_shortcut(code[:k] + [bad] + code[k:])[-1] == code[-1], bad  # a changed coordinate keeps the round trip
+
+
 def uam_check(glsl_path, stage):
     uam = os.environ.get('UAM', '/opt/devkitpro/tools/bin/uam')
     out = glsl_path + '.dksh'
@@ -888,6 +945,7 @@ def main():
     ap.add_argument('--out-dir', help='output directory for --all')
     ap.add_argument('--check', action='store_true', help='compile the output with uam')
     args = ap.parse_args()
+    cube_shortcut_check()
     if args.all:
         files = sorted(f for f in os.listdir(args.all) if f.endswith('.ucode.vert') or f.endswith('.ucode.frag'))
         os.makedirs(args.out_dir or args.all, exist_ok=True)
