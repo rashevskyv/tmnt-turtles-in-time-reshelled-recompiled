@@ -234,6 +234,7 @@ struct HostImage {
   HostImage* copy = nullptr;    // render target: the resolve destination that holds this target's contents
   HostImage* target = nullptr;  // resolve destination: the render target that has it as `copy`
   uint32_t copy_swap = 0;       // render target: the swap of that resolve
+  bool gone = false;            // resolve destination: its contents went back to a target (TakeOver), this image holds junk
   // Depth target: the depth resolve image with the same depth values (its content_serial then), until a depth write.
   HostImage* saved = nullptr;
   uint32_t saved_serial = 0;
@@ -607,6 +608,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
 #endif
     Log("resolves of a whole target: %s (file dk_no_handover)", hand_over_ ? "the images change places" : "copied");
     if (access((debug_dir + "dk_full_barriers").c_str(), F_OK) == 0) to_texture_ = DkBarrier_Full;
+    take_over_ = hand_over_ && access((debug_dir + "dk_no_takeover").c_str(), F_OK) != 0;
     Log("a target becomes a texture: %s barrier (file dk_full_barriers)", to_texture_ == DkBarrier_Full ? "full" : "fragment");
     res540_ = rex_nx_setting_res540() != 0;
     Log("screen-sized targets: %s", res540_ ? "960x540 (menu RESOLUTION 540P)" : "1280x720");
@@ -918,6 +920,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
           if (MemoryChanged(*tex, c.base, c.split_candidate ? tex->mem_bytes : c.bytes)) valid = false; else tex->checked_serial = serial_;
         }
         if (valid) {
+          if (tex->gone) ReadOfGone(*tex, *ps);
           if (tex->depth_resolve && !IsDepthTexture(fetch.format)) depth_alias = true;
           if (c.split_candidate) ComposeAdjacentResolve(f, *tex);
           dkCmdBufBindTextures(cmd, DkStage_Fragment, tb.fetch_constant, &c.handle, 1);
@@ -938,6 +941,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
       }
       HostImage* tex = TextureImage(f, info, fetch);
       if (!tex) { textures_ok = false; continue; }  // e.g. the staging ring is full this frame: draw next frame
+      if (tex->gone) ReadOfGone(*tex, *ps);
       if (tex->depth_resolve && !IsDepthTexture(fetch.format)) depth_alias = true;
       // A depth resolve image holds host values (never guest bytes): the fetch's tiling, format and byte order
       // say nothing about it, so the two slices of the scene depth compose whatever the fetch declares.
@@ -1058,6 +1062,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
         if (colors[i] && ((colors[i]->copy && colors[i]->copy_swap == swaps_) || !ReplacesColor(regs, i))) overwritten = false;
     } else if (overwritten) {
       overwritten = rects && index_count == 3 && !index_buffer_info && OverwritesTarget(regs, *vs, *ps, color_mask, dc, *color);
+      if (overwritten && TakeOver(f, regs, *vs, *ps, dc, color)) return true;
     }
     if (!BindTargetSet(cmd, colors, depth, overwritten)) { skipped_++; return true; }
     uint32_t target_w = color ? color->width : depth->width;
@@ -2367,7 +2372,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
       if (r->width == width && r->height == height && r->format == format && r->flags == flags && r->is_depth == is_depth &&
           r->scaled == scaled) {
         free_images_.erase(free_images_.begin() + i);
-        r->from_resolve = false;
+        r->from_resolve = r->gone = false;
         r->rb_swapped = false;
         r->depth_resolve = false;
         r->content_serial = 0;
@@ -2500,33 +2505,81 @@ class Deko3dCommandProcessor : public CommandProcessor {
     if (!hand_over_ || src->copy || dst->target || src->width != dst->width || src->height != dst->height ||
         src->format != dst->format || src->scaled != dst->scaled) return false;
     HostImage *t = dst, *d = src;
-    targets_[TargetKey(src->edram_base, src->edram_pitch, false)] = t;
-    guest_images_[dst->guest_base] = d;
-    t->edram_base = src->edram_base;
-    t->edram_pitch = src->edram_pitch;
-    d->guest_base = dst->guest_base;
-    d->checked_serial = dst->checked_serial;
-    d->edram_base = d->edram_pitch = 0;
-    t->guest_base = 0;  // the frame's cached texture binds (Frame::TexBind) of this image are stale now
-    t->from_resolve = t->rb_swapped = t->depth_resolve = t->reversed_channels = false;
-    t->content_serial = 0;
-    dkCmdBufBarrier(f.cmdbuf, to_texture_, DkInvalidateFlags_Image);
-#ifdef TMNT_DK_GL
-    // The PC test host: a target that is wrongly taken for overwritten shows magenta.
-    if (std::getenv("TMNT_DK_MAGENTA")) {
-      BindTargets(f.cmdbuf, t, nullptr);
-      const DkScissor sc = t->PxScissor({0, 0, t->width, t->height});
-      dkCmdBufSetScissors(f.cmdbuf, 0, &sc, 1);
-      const float magenta[4] = {1, 0, 1, 1};
-      dkCmdBufClearColor(f.cmdbuf, 0, DkColorMask_RGBA, magenta);
-    }
-#endif
+    ChangePlaces(f, d, t);
+    PaintJunk(f, t);
     t->copy = d;
     t->copy_swap = swaps_;
     d->target = t;
     src = t;
     dst = d;
     return true;
+  }
+
+  // The render target's image becomes the guest image, and the guest image becomes the render target.
+  void ChangePlaces(Frame& f, HostImage* target, HostImage* image) {
+    targets_[TargetKey(target->edram_base, target->edram_pitch, false)] = image;
+    guest_images_[image->guest_base] = target;
+    image->edram_base = target->edram_base;
+    image->edram_pitch = target->edram_pitch;
+    target->guest_base = image->guest_base;
+    target->checked_serial = image->checked_serial;
+    target->edram_base = target->edram_pitch = 0;
+    image->guest_base = 0;  // the frame's cached texture binds (Frame::TexBind) of this image are stale now
+    image->from_resolve = image->rb_swapped = image->depth_resolve = image->reversed_channels = image->gone = false;
+    image->content_serial = 0;
+    dkCmdBufBarrier(f.cmdbuf, to_texture_, DkInvalidateFlags_Image);
+  }
+
+  // The PC test host: an image whose contents nobody may use any more shows magenta (TMNT_DK_MAGENTA=1).
+  void PaintJunk([[maybe_unused]] Frame& f, [[maybe_unused]] HostImage* t) {
+#ifdef TMNT_DK_GL
+    if (!std::getenv("TMNT_DK_MAGENTA")) return;
+    BindTargets(f.cmdbuf, t, nullptr);
+    const DkScissor sc = t->PxScissor({0, 0, t->width, t->height});
+    dkCmdBufSetScissors(f.cmdbuf, 0, &sc, 1);
+    const float magenta[4] = {1, 0, 1, 1};
+    dkCmdBufClearColor(f.cmdbuf, 0, DkColorMask_RGBA, magenta);
+#endif
+  }
+
+  // The guest's colour restore (a texel for a pixel, over the whole target) without its draw, 0.27 ms on the console: the
+  // resolved image becomes the target again. In the level nobody reads that image before the next resolve into it. Should a
+  // draw do so, it gets junk until that resolve, and ReadOfGone turns this off. `t`: the target, and `overwritten` holds for the draw.
+  bool TakeOver(Frame& f, const RegisterFile& regs, const DkShaderObj& vs, const DkShaderObj& ps, reg::RB_DEPTHCONTROL dc, HostImage* t) {
+    if (!take_over_ || vs.ucode_data_hash() != 0x4486785457CA26D2ull || ps.ucode_data_hash() != 0x3C8475FC4A075479ull ||
+        dc.stencil_enable || ps.texture_bindings().size() != 1) return false;
+    const auto fetch = regs.GetTextureFetch(ps.texture_bindings()[0].fetch_constant);
+    const auto it = guest_images_.find(fetch.base_address << 12);
+    if (it == guest_images_.end()) return false;
+    HostImage* const from = it->second;
+    auto c = [&](uint32_t reg, uint32_t k) { return regs.Get<float>(XE_GPU_REG_SHADER_CONSTANT_000_X + reg * 4 + k); };
+    if (!from->from_resolve || from->depth_resolve || from->gone || from->target || !from->content_serial || from->width != t->width ||
+        from->height != t->height || from->format != t->format || from->scaled != t->scaled || ResolveSwizzle(from->rb_swapped, fetch.swizzle) ||
+        c(241, 0) != c(240, 0) || c(241, 1) != c(240, 1) || c(241, 2) != 0.0f || c(241, 3) != 0.0f ||
+        MemoryChanged(*from, from->guest_base, from->mem_bytes)) return false;
+    TakeBack(t, true);  // drops the link only
+    t->from_resolve = true;
+    t->rb_swapped = from->rb_swapped;
+    t->content_serial = from->content_serial;
+    t->mem_hash = from->mem_hash;
+    t->mem_bytes = from->mem_bytes;
+    t->resolve_pitch = from->resolve_pitch;
+    t->resolve_height = from->resolve_height;
+    t->resolve_format = from->resolve_format;
+    t->resolve_endian = from->resolve_endian;
+    t->resolve_frame = 0;  // no part of a split texture (ComposeAdjacentResolve)
+    ChangePlaces(f, t, from);
+    t->gone = true;
+    PaintJunk(f, t);
+    Checkpoint(f, "take over %08X as EDRAM %u %ux%u", t->guest_base, from->edram_base, from->width, from->height);
+    LogOnce("takeover", "colour restore of EDRAM %u from %08X: the images change places", from->edram_base, t->guest_base);
+    return true;
+  }
+
+  void ReadOfGone(HostImage& image, const DkShaderObj& ps) {
+    image.gone = take_over_ = false;
+    Log("texture %08X is read by PS %016llX after a restore took its image: such restores are drawn from now on", image.guest_base,
+        (unsigned long long)ps.ucode_data_hash());
   }
 
   // Before a write to a target whose contents went away with a resolve.
@@ -2795,6 +2848,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
       Checkpoint(f, "resize %08X %ux%u -> %ux%u copy %ux%u", base, img->width, img->height, resized->width, resized->height, cw, ch);
       dkCmdBufBarrier(f.cmdbuf, DkBarrier_Full, DkInvalidateFlags_Image);
       resized->from_resolve = img->from_resolve;
+      resized->gone = img->gone;
       resized->rb_swapped = img->rb_swapped;
       resized->depth_resolve = img->depth_resolve;
       resized->content_serial = img->content_serial;
@@ -3039,7 +3093,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
       if (reuploads_ <= 8) Log("texture at %08X re-uploaded (%s, %ux%u): its memory changed", base,
                                img->from_resolve ? "was a resolve destination" : "was uploaded before", img->width, img->height);
     }
-    img->from_resolve = false;
+    img->from_resolve = img->gone = false;
     img->rb_swapped = false;
     img->depth_resolve = false;
     img->resolve_pitch = img->resolve_height = 0;
@@ -3654,6 +3708,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     bool done = whole && src->copy == dst;
     if (!done && dst->target) TakeBack(dst->target, false);
     if (!done && whole) done = HandOver(f, src, dst);
+    if (whole) dst->gone = false;
     dst->from_resolve = true;
     dst->depth_resolve = false;
     // RB_COPY_DEST_INFO swap exchanges R and B in the written texels. The image keeps the target's channels: see
@@ -3822,6 +3877,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
   bool res540_ = false;       // menu RESOLUTION 540P, read once at start (HostImage::scaled)
   bool color_comp_ = true;    // colour targets with the hardware compression (TargetImage)
   bool hand_over_ = true;     // a resolve of a whole target without a copy (HandOver)
+  bool take_over_ = true;     // a colour restore of a whole target without a draw (TakeOver); off: the file dk_no_takeover
   // Between drawing to an image and a pixel shader that reads it. The full barrier also stops the reading of commands and
   // waits for the host engine; about 32 a level frame. This one waits for the 3D engine and drops the texture cache, which
   // is all a shader needs. Copies go through another engine: they keep the full one.
