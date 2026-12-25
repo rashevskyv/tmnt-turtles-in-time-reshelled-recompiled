@@ -56,7 +56,7 @@ def main():
     print('/* tools/hot_order.py: %s */\n.text : {\n  KEEP(*(.crt0))' % msg)  # the NRO starts with _start
     for n in hot:
         print('  *(.text.%s%s)' % ('__imp__' if n.startswith('sub_') else '', n))
-    print('}')
+    print('  *(.text.rex_nx_code_swap)  /* the end of the hot part: switch/host/code_blocks_nx.cpp */\n}')
 
 
 if __name__ == '__main__':

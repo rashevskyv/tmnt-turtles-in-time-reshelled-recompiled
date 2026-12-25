@@ -2165,4 +2165,5 @@
   *(.text.__imp__sub_82A66318)
   *(.text.__imp__sub_82A66668)
   *(.text.__imp__sub_82A69B48)
+  *(.text.rex_nx_code_swap)  /* the end of the hot part: switch/host/code_blocks_nx.cpp */
 }

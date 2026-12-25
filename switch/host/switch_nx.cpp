@@ -35,6 +35,10 @@ void rex_nx_membench(void);
 void rex_nx_reserve_pool(void);
 const uint8_t* rex_nx_physical_base(void);
 unsigned rex_nx_release_memory(void);
+// code_blocks_nx.cpp: the hot functions on 2 MB pages, and back again for hbloader.
+void rex_nx_code_blocks(void);
+bool rex_nx_code_blocks_undo(void);
+const char* rex_nx_code_blocks_status(void);
 // libnx's heap bounds (newlib.c).
 extern char* fake_heap_start;
 extern char* fake_heap_end;
@@ -287,10 +291,18 @@ extern "C" Result __wrap_nvGpuChannelAppendEntry(NvGpuChannel* c, iova_t start, 
     return __real_nvGpuChannelAppendEntry(c, start, num_cmds, flags, flush_threshold);
 }
 
+// The new thread and its creator both call this: the first one wins. A new thread at the address of an ended one takes
+// its slot over.
 void register_thread(Thread* thread, const char* name) {
     mutexLock(&nx_threads_lock);
+    bool known = false;
+    for (const NxThread& t : nx_threads) known |= t.thread == thread;
     for (NxThread& t : nx_threads) {
-        if (t.thread == nullptr) {
+        if (t.thread == thread && t.handle == thread->handle) {
+            mutexUnlock(&nx_threads_lock);
+            return;
+        }
+        if (t.thread == (known ? thread : nullptr)) {
             t.thread = thread;
             t.handle = thread->handle;
             std::snprintf(t.name, sizeof(t.name), "%s", name);
@@ -836,12 +848,14 @@ bool worker_boost = false;
 }
 
 extern "C" void userAppInit(void) {
+    rex_nx_code_blocks();  // first: no other thread may exist yet
     open_log();
     std::set_terminate(terminate_handler);
     std::printf("[nx] TMNT: Turtles in Time Re-Shelled, version " TMNT_VERSION ", built " TMNT_BUILD_UTC "\n");
     // The NRO is not a registered module, so an Atmosphere crash report shows its addresses without a name:
     // ELF offset = address - this base (addr2line on /root/tmnt/elf/tmnt-<version>.elf).
     std::printf("[nx] nro base 0x%llX\n", (unsigned long long)reinterpret_cast<uintptr_t>(&_start));
+    std::printf("[nx] code: %s\n", rex_nx_code_blocks_status());
     AppletType type = appletGetAppletType();
     const bool application = type == AppletType_Application || type == AppletType_SystemApplication;
     std::printf("[nx] launch: %s (applet type %d)\n",
@@ -1114,7 +1128,7 @@ extern "C" [[noreturn]] void rex_nx_quick_exit(const char* why, bool to_menu) {
         const unsigned held = rex_nx_release_memory();
         std::printf("[nx] exit: %u thread stacks released, %u guest memory blocks still held%s\n", stacks, held,
                     held ? ": to the HOME menu instead" : "");
-        to_loader = held == 0;
+        to_loader = held == 0 && rex_nx_code_blocks_undo();
     }
     std::fflush(stdout);
     fsync(fileno(stdout));
@@ -1149,6 +1163,9 @@ static void* spread_and_run(void* p) {
     // the thread over cores 0-2 round robin.
     char name[40] = "thread";
     Thread* self = threadGetSelf();
+    // rex_nx_quick_exit pauses the registered threads. A thread that comes later must not run: its code goes away.
+    register_thread(self, "thread");
+    if (exit_claimed) for (;;) svcSleepThread(INT64_MAX);
     mutexLock(&nx_threads_lock);
     for (const NxThread& t : nx_threads) {
         if (t.thread == self) {
