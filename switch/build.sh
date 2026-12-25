@@ -24,6 +24,10 @@ export PATH=$DEVKITPRO/tools/bin:$DEVKITPRO/devkitA64/bin:$PATH
 LTO=${TMNT_LTO:-OFF}; LTO=${LTO^^}
 FLAVOUR=$([ "$LTO" = ON ] && echo "-lto" || true)
 BUILD=${TMNT_BUILD_DIR:-$SRC/out/build/switch$FLAVOUR}
+# TMNT_PGO=gen | use: a build that counts branches | one that uses the counts in $ROOT/gcda (switch/switch.cmake TMNT_PGO).
+PGO=${TMNT_PGO:-}
+if [ -n "$PGO" ]; then BUILD=${TMNT_BUILD_DIR:-$SRC/out/build/switch-pgo}; FLAVOUR=-pgo$PGO; fi
+[ "$PGO" != use ] || ls "$ROOT"/gcda/*.gcda > /dev/null || { echo "no profile in $ROOT/gcda"; exit 1; }
 MANIFEST=tmnt_turtles_in_time_reshelled_manifest.toml
 # The base port's codegen tools: loop_barriers.py (guest loads are not volatile, see sdk-edits-tmnt.py).
 BASE_TOOLS=${TMNT_BASE_TOOLS:-/mnt/d/git/dev/renut-ref/renut_nx_ultimate_base/tools}
@@ -138,6 +142,7 @@ cmake -S "$SRC" -B "$BUILD" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DREXSDK_DIR="$SDK" -DREXGLUE_HOST_CLI=/bin/true -DNVK_SDK="$NVK_SDK" -DTMNT_VERSION="$VERSION" -DTMNT_ICON="$ICON" \
     -DTMNT_DEKO3D_LIB="${TMNT_DEKO3D_LIB:-deko3d}" -DTMNT_SWITCH_LTO="$LTO" -DTMNT_KEEP_VOLATILE="${TMNT_KEEP_VOLATILE:-OFF}" \
+    -DTMNT_PGO="$PGO" -DTMNT_PGO_DIR="$ROOT/gcda" \
     -DREXGLUE_ENABLE_TRACY=OFF -DREXGLUE_ENABLE_PERF_COUNTERS=ON > "$BUILD/configure.log" 2>&1 \
     || { tail -20 "$BUILD/configure.log"; exit 1; }
 # A failed build must not leave the previous NRO behind for deploy.sh.

@@ -149,6 +149,25 @@ if(TMNT_SWITCH_LTO)
     set_property(SOURCE ${TMNT_SWITCH_HOST}/fiber_nx.cpp TARGET_DIRECTORY rexcore APPEND PROPERTY COMPILE_OPTIONS -fno-lto)
     message(STATUS "tmnt: LTO")
 endif()
+# TMNT_PGO (switch/build.sh: TMNT_PGO=gen, then TMNT_PGO=use): the game code laid out by what a run on the console took.
+# gen counts every branch; the end of a `bench` run writes sdmc:/switch/tmnt/gcda/*.gcda (nx_input_driver.cpp). use reads
+# them from TMNT_PGO_DIR. Both have one build folder: a .gcda is named after its object's full path. No value profiles
+# (memory), and code the run never met is compiled as without a profile. -fno-reorder-functions keeps the section names
+# that hot_functions.ld orders; the cold parts of a function still go to .text.unlikely.
+set(TMNT_PGO "" CACHE STRING "Profile-guided optimisation of the game code: gen, use or nothing")
+set(TMNT_PGO_DIR "" CACHE PATH "TMNT_PGO=use: the folder with the .gcda files")
+if(TMNT_PGO STREQUAL "gen")
+    set(_pgo -fprofile-generate=sdmc:/switch/tmnt/gcda -fno-profile-values -fprofile-update=single)
+    target_link_options(tmnt PRIVATE -fprofile-generate -Wl,-u,__gcov_dump)
+elseif(TMNT_PGO STREQUAL "use")
+    set(_pgo -fprofile-use=${TMNT_PGO_DIR} -fprofile-partial-training -fno-profile-values -fno-reorder-functions -Wno-missing-profile)
+endif()
+if(TMNT_PGO)
+    foreach(_t tmnt_recomp tmnt_turtles_in_time_reshelled_TMNT_r)
+        target_compile_options(${_t} PRIVATE "$<$<COMPILE_LANGUAGE:C,CXX>:${_pgo}>")
+    endforeach()
+    message(STATUS "tmnt: PGO ${TMNT_PGO}")
+endif()
 # nx_create_nro ignores NAME/AUTHOR/VERSION: the NACP is generated here and handed to it.
 nx_generate_nacp(tmnt.nacp NAME "TMNT Re-Shelled" AUTHOR "tmnt-recomp" VERSION "${TMNT_VERSION}")
 # The hbmenu icon: the logo and title thumbnail from the player's own game files (tools/game_icon.py, switch/build.sh).
