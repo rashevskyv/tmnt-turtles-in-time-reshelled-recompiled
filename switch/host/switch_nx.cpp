@@ -213,10 +213,10 @@ int thread_room(const char* when) {
 
 // The log's last line: the game's part of the way out is done. fs alone, with a session of its own: the C library's file
 // locks may belong to a paused thread.
-void log_exit_done() {
-    char line[96];
-    const int length = std::snprintf(line, sizeof(line), "[nx] exit: the services are closed after %u ms, hbloader goes on\n",
-                                     unsigned(armTicksToNs(armGetSystemTick() - exit_start) / 1000000));
+void log_exit_done(unsigned plain) {
+    char line[160];
+    const int length = std::snprintf(line, sizeof(line), "[nx] exit: the services are closed after %u ms, %u uncached parts of the heap are plain again, hbloader goes on\n",
+                                     unsigned(armTicksToNs(armGetSystemTick() - exit_start) / 1000000), plain);
     FsFileSystem sd;
     FsFile file;
     s64 size;
@@ -234,13 +234,27 @@ void log_exit_done() {
     smExit();
 }
 
+// nvExit takes the GPU's mappings away, but nobody destroys the deko3d blocks: their pages stay uncached (nvMapCreate).
+// hbloader gives the next program the largest range of PLAIN heap pages only: 1599 of 3279 MB after 0.156.
+unsigned plain_heap() {
+    unsigned changed = 0;
+    MemoryInfo mi;
+    u32 pi;
+    const u64 start = reinterpret_cast<u64>(envGetHeapOverrideAddr()), end = start + envGetHeapOverrideSize();
+    for (u64 at = start; at < end && R_SUCCEEDED(svcQueryMemory(&mi, &pi, at)); at = mi.addr + mi.size)
+        if ((mi.type & MemState_Type) == MemType_Heap && mi.attr == MemAttr_IsUncached &&
+            R_SUCCEEDED(svcSetMemoryAttribute(reinterpret_cast<void*>(mi.addr), mi.size, MemAttr_IsUncached, 0)))
+            changed++;
+    return changed;
+}
+
 // The way back to hbloader, after libnx's exit has closed the window, hid, the applet and fs: the GPU's nvdrv session
 // (its mappings and the 32 MB transfer memory in the heap) and audout go too, as hbloader loads hbmenu into this
 // process and its heap. A service exit is a no-op once its count is 0.
 [[noreturn]] void return_to_loader(int rc) {
     for (int i = 0; i < 8; i++) nvExit();
     for (int i = 0; i < 8; i++) audoutExit();
-    log_exit_done();
+    log_exit_done(plain_heap());
     exit_done = true;
     threadWaitForExit(&exit_watch);  // its code goes away with the NRO
     threadClose(&exit_watch);
@@ -1159,15 +1173,11 @@ extern "C" [[noreturn]] void rex_nx_quick_exit(const char* why, bool to_menu) {
     if (exit_claimed.exchange(true))
         for (;;) svcSleepThread(INT64_MAX);  // another thread is on its way out
     exit_start = armGetSystemTick();
-    // Less room than a game needs: the HOME menu, so the next start gets a new process.
-    const bool room = thread_room("exit") >= 40;
-    bool to_loader = to_menu && loader_return && threadGetSelf() == main_thread && !nx_threads_full && room;
-    std::printf("[nx] exit: %s: the other threads are paused, then libnx's exit to %s\n", why,
-                to_loader ? "hbloader (hbmenu)" : "the HOME menu");
+    std::printf("[nx] exit: %s: the other threads are paused, then libnx's exit\n", why);
     userAppExit();
     if (R_SUCCEEDED(threadCreate(&exit_watch, exit_watch_loop, nullptr, nullptr, 0x4000, 0x20, 2))) threadStart(&exit_watch);
     const Handle self = threadGetCurHandle();
-    unsigned paused = 0, failed = 0, stacks = 0;
+    unsigned paused = 0, ended = 0, failed = 0, stacks = 0;
     bool was_paused[64] = {};
     // A paused thread keeps its locks for good, and the way out needs two of them: printf's (below) and malloc's (nvExit
     // frees nvdrv's transfer memory). So this thread takes both first and never gives them back; they are recursive.
@@ -1178,11 +1188,20 @@ extern "C" [[noreturn]] void rex_nx_quick_exit(const char* why, bool to_menu) {
     }
     for (NxThread& t : nx_threads) {
         if (!t.thread || t.handle == self) continue;
-        // A thread that has ended fails here: its handle is closed.
-        was_paused[&t - nx_threads] = R_SUCCEEDED(svcSetThreadActivity(t.handle, ThreadActivity_Paused));
-        (was_paused[&t - nx_threads] ? paused : failed)++;
+        // InvalidState = it has ended and nobody joined it: its stack and its place in the thread limit are still taken.
+        // InvalidHandle = it was joined, nothing is left of it.
+        const Result rc = svcSetThreadActivity(t.handle, ThreadActivity_Paused);
+        const bool over = rc == KERNELRESULT(InvalidState) && R_SUCCEEDED(svcWaitSynchronizationSingle(t.handle, 0));
+        was_paused[&t - nx_threads] = R_SUCCEEDED(rc) || rc == KERNELRESULT(InvalidState);
+        (R_SUCCEEDED(rc) ? paused : over ? ended : failed)++;
+        if (over) svcCloseHandle(t.handle);
     }
-    // A paused thread never runs again: its stack mirror (svcMapMemory, threadCreate) goes, its heap pages come back.
+    // Less room than a game needs: the HOME menu, so the next start gets a new process. A bench run starts the Hub next,
+    // for FTP: that needs less.
+    const bool room = thread_room("exit") >= (std::strcmp(why, "the bench is over") == 0 ? 16 : 40);
+    bool to_loader = to_menu && loader_return && threadGetSelf() == main_thread && !nx_threads_full && room;
+    std::printf("[nx] exit: on to %s\n", to_loader ? "hbloader (hbmenu)" : "the HOME menu");
+    // None of these threads runs again: the stack mirror (svcMapMemory, threadCreate) goes, its heap pages come back.
     for (NxThread& t : nx_threads) {
         MemoryInfo mi;
         u32 pi;
@@ -1193,7 +1212,7 @@ extern "C" [[noreturn]] void rex_nx_quick_exit(const char* why, bool to_menu) {
             stacks++;
     }
     mutexUnlock(&nx_threads_lock);
-    std::printf("[nx] exit: %u threads paused, %u not\n", paused, failed);
+    std::printf("[nx] exit: %u threads paused, %u had ended, %u not\n", paused, ended, failed);
     if (to_loader) {
         const unsigned held = rex_nx_release_memory();
         std::printf("[nx] exit: %u thread stacks released, %u guest memory blocks still held%s\n", stacks, held,
