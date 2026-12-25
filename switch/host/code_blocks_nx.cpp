@@ -6,8 +6,10 @@
 // the size of the code in RAM). Two things differ: only the hot part moves, and the old copy comes back before the game returns
 // to hbloader, whose own unmap needs it (rex_nx_quick_exit).
 //
-// The swap can not run from the code it unmaps: rex_nx_code_swap is the last entry of hot_functions.ld and starts a page, so
-// its address is also the end of the range. No other thread may run: first line of userAppInit, and after the pause at the exit.
+// Only whole 2 MB blocks help, and the start of the NRO can be anywhere in one. So hot_functions.ld puts 2 MB of cold functions
+// in front of the hot ones and 2 MB behind them, and the blocks that lie fully in between move (0.145 had no such padding and
+// covered no block at all). The swap can not run from the code it unmaps: rex_nx_code_swap is the last entry of
+// hot_functions.ld, behind the last whole block. No other thread may run: first line of userAppInit, and after the pause at the exit.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -25,7 +27,7 @@ Result rex_nx_code_swap(Handle process, u64 va, u64 old_src, u64 new_src, u64 si
 
 asm(R"(
     .section .text.rex_nx_code_swap,"ax",%progbits
-    .balign 4096
+    .balign 16
     .global rex_nx_code_swap
     .type rex_nx_code_swap, %function
 rex_nx_code_swap:
@@ -93,10 +95,11 @@ extern "C" void rex_nx_code_blocks(void) {
         std::snprintf(status, sizeof(status), "left where it is: %s (0x%llX)", why, (unsigned long long)value);
     };
     const Handle self = envGetOwnProcessHandle();
-    const u64 va = reinterpret_cast<u64>(&_start), size = reinterpret_cast<u64>(&rex_nx_code_swap) - va;
+    const u64 begin = reinterpret_cast<u64>(&_start), end = reinterpret_cast<u64>(&rex_nx_code_swap);
+    const u64 va = (begin + block - 1) & ~(block - 1), last = end & ~(block - 1), size = last > va ? last - va : 0;
     if (access("sdmc:/switch/tmnt/nocodeblocks", F_OK) == 0) return stay("switched off by sdmc:/switch/tmnt/nocodeblocks", 0);
     if (self == INVALID_HANDLE) return stay("no process handle from the loader", 0);
-    if ((va | size) & 0xFFF || size > 32 * 1024 * 1024) return stay("the hot functions are not in front of the code", size);
+    if (!size || size > 32 * 1024 * 1024) return stay("the hot functions are not in front of the code", end - begin);
     // The loader's copy is the start of the heap, lent to the kernel. A wrong guess changes nothing: the unmap compares the pages.
     MemoryInfo old;
     u32 page_info;
@@ -104,19 +107,19 @@ extern "C" void rex_nx_code_blocks(void) {
     if (R_FAILED(svcGetInfo(&heap, InfoType_HeapRegionAddress, CUR_PROCESS_HANDLE, 0)) ||
         R_FAILED(svcQueryMemory(&old, &page_info, heap)) || !(old.attr & MemAttr_IsBorrowed))
         return stay("the loader's copy is not at the start of the heap", heap);
-    char* raw = static_cast<char*>(memalign(block, size + block + 0x1000));  // a page free behind it: whole pages are lent
+    heap += va - begin;
+    char* raw = static_cast<char*>(memalign(block, size + 0x1000));  // a page free behind it: whole pages are lent
     if (!raw) return stay("no memory", size);
-    const u64 copy = reinterpret_cast<u64>(raw) + (va & (block - 1));
-    std::memcpy(reinterpret_cast<void*>(copy), reinterpret_cast<const void*>(va), size);
+    const u64 copy = reinterpret_cast<u64>(raw);
+    std::memcpy(raw, reinterpret_cast<const void*>(va), size);
     armDCacheFlush(reinterpret_cast<void*>(copy), size);
     if (const Result rc = rex_nx_code_swap(self, va, heap, copy, size)) {
         std::free(raw);
         return stay("the kernel refused", rc);
     }
     code_va = va, code_size = size, loader_copy = heap, block_copy = copy;
-    const u64 first = (va + block - 1) & ~(block - 1), last = (va + size) & ~(block - 1);
-    std::snprintf(status, sizeof(status), "%llu KB of hot functions in line with 2 MB pages, %llu whole ones",
-                  (unsigned long long)(size >> 10), (unsigned long long)(last > first ? (last - first) / block : 0));
+    std::snprintf(status, sizeof(status), "%llu blocks of 2 MB from +0x%llX hold the hot functions", (unsigned long long)(size / block),
+                  (unsigned long long)(va - begin));
 }
 
 // Before the return to hbloader, every other thread paused. False: the old copy is not back, the process has to end.

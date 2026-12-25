@@ -17,6 +17,8 @@ P=switch/push_verified.sh
 ftp_names() { curl -sS -m 20 "ftp://$CLX_FTP$1/" | tr -d '\r' | awk '{print $NF}'; }
 clean_old() {
     local n f cmds
+    # Kefir Hub may have closed its FTP after the upload: an empty list would then look like a clean card.
+    curl -sS -m 20 --connect-timeout 6 "ftp://$CLX_FTP/switch/" -o /dev/null || { echo "old versions NOT checked: no FTP"; return 1; }
     for n in $(ftp_names /switch | awk '/^tmnt-[0-9]/'); do
         cmds=()
         case "$n" in

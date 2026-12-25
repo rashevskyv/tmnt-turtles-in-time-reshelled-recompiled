@@ -2146,7 +2146,11 @@ class Deko3dCommandProcessor : public CommandProcessor {
     // ponytail: the trail costs one formatted line and one GPU report per draw, so it ends after 100 frames of 100+ draws
     // (about 10 s of a level at 10 fps). Frames 20 and 60 write their step times; the fps before and after the
     // "GPU trail off" line gives the trail's own cost. A later fault needs the dk_gpu_checkpoints file.
-    if (trail_ && f.draw_log.size() >= 100) {
+    // Then it waits at 100 for a frame of a fight (700+ draws) and comes back until one such frame is written (table 2).
+    const size_t draws = f.draw_log.size();
+    if (!trail_ && trail_frames_ == 100 && draws >= 700) {
+      trail_ = true;
+    } else if (trail_ && draws >= 100) {
       ++trail_frames_;
 #ifdef TMNT_DK_GL
       if (trail_frames_ == 80) trail_frames_ = 0;  // never off
@@ -2156,6 +2160,14 @@ class Deko3dCommandProcessor : public CommandProcessor {
       if (trail_frames_ == 100) {
         trail_ = false;
         Log("GPU trail off: 100 frames of 100+ draws finished");
+      } else if (trail_frames_ > 100 && draws >= 700 && finished && !f.checkpoints.empty()) {
+        WriteStepTimes(f, 2);
+        trail_ = false;
+        trail_frames_ = 1000;  // done
+        Log("GPU trail off: a frame of %zu draws written", draws);
+      } else if (trail_frames_ == 200) {
+        trail_ = false;
+        trail_frames_ = 100;  // the fight was over: wait for the next one
       }
     }
     f.draw_log.clear();

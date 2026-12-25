@@ -153,6 +153,13 @@ done
 # ld --section-ordering-file puts its functions in front of everything: the NRO must still begin with _start.
 [ ! -f "$BUILD/tmnt.nro" ] || "$DEVKITPRO/devkitA64/bin/aarch64-none-elf-nm" "$BUILD/tmnt.elf" | awk '$1 ~ /^0+$/ && $3 == "_start" {f=1} END {exit !f}' ||
     { echo "_start is not the first code of tmnt.elf"; rm -f "$BUILD/tmnt.nro"; exit 1; }
+# 2 MB or more of cold code in front of the hot functions and behind them (switch/host/code_blocks_nx.cpp).
+[ ! -f "$BUILD/tmnt.nro" ] || { sed -n 's/^ *\/\* \(hot\|cold\) \*\/.*/= \1/p; s/^ *\*(\.text\.\(.*\)).*/\1/p' "$SRC/switch/hot_functions.ld"
+    echo "= nm"; "$DEVKITPRO/devkitA64/bin/aarch64-none-elf-nm" "$BUILD/tmnt.elf"; } | awk '
+    $1 == "=" {part = $2; next} part == "hot" {hot[$1] = 1; next} part != "nm" {next}
+    {a = strtonum("0x" $1)} $3 in hot {if (!n++ || a < lo) lo = a; if (a > hi) hi = a} $3 == "rex_nx_code_swap" {swap = a}
+    END {printf "hot functions: %d from 0x%x to 0x%x, swap code at 0x%x\n", n, lo, hi, swap; exit !(lo >= 0x200000 && swap - hi >= 0x200000)}' ||
+    { echo "the hot functions have less than 2 MB of other code around them: tools/hot_order.py"; rm -f "$BUILD/tmnt.nro"; exit 1; }
 ls -la "$BUILD"/tmnt.nro "$BUILD"/tmnt.elf 2>/dev/null || true
 sha1sum "$BUILD"/tmnt.nro 2>/dev/null || true
 # What hbmenu will show; the NACP version must be this build's.
