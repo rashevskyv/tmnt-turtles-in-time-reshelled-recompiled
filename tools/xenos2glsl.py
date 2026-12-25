@@ -28,6 +28,7 @@ Interface of the generated GLSL (the deko3d backend relies on it):
     python3 tools/xenos2glsl.py --all <dump dir> --out <dir> [--check]   (every dump; --check runs uam)
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -812,6 +813,8 @@ class Translator:
         out.append('}')
         if self.uses_cube:
             out = cube_shortcut(out)
+        if self.name[7:23] == '50E37CF263DBED92':
+            out = shadow_filter(out)
         meta = {
             'name': self.name, 'stage': self.stage,
             'attributes': self.attrs if self.stage == 'vert' else [],
@@ -925,6 +928,38 @@ def cube_shortcut_check():
     assert cube_shortcut(code)[-1] == 'vec4 t = texture(tf_1, cube_1);'
     for k, bad in ((9, 'r6.y = 0.0;'), (9, 'r6 = r1;'), (6, 'r2.x = r1.x;'), (2, 'r0.y = v9.y;'), (9, '}')):
         assert cube_shortcut(code[:k] + [bad] + code[k:])[-1] == code[-1], bad  # a changed coordinate keeps the round trip
+
+
+# The end of PS 50E37CF263DBED92 (the shadow filter, up to 1280x720 pixels): nine texels round the place in each of two
+# cascades, compared with r0.w and weighted, r7.z between the two, r0.y = how much of the shadow counts. The nine weights
+# are the mean of four bilinear 2x2 filters, so four gathers fetch what 9 point fetches did, and a cascade that has no
+# weight here is not read. The same compares and weights (its c255 holds the literals 0, 1, 0.25).
+SHADOW_FILTER = """float shadow_pcf(vec2 uv, float ref) {  // ref: 1 - r0.w; the guest compares 1 - texel > r0.w
+  vec2 size = tsize[0].zw, inv = 1.0 / size, p = uv * size, f = fract(p), b = p - f;  // b: the corner between the texels b - 1 and b
+  vec4 w = vec4((1.0 - f.x) * f.y, f.x * f.y, f.x * (1.0 - f.y), (1.0 - f.x) * (1.0 - f.y));  // textureGather's order
+  vec4 n = vec4(lessThan(textureGather(tf_1, b * inv), vec4(ref)));
+  n += vec4(lessThan(textureGather(tf_1, (b + vec2(1.0, 0.0)) * inv), vec4(ref)));
+  n += vec4(lessThan(textureGather(tf_1, (b + vec2(0.0, 1.0)) * inv), vec4(ref)));
+  n += vec4(lessThan(textureGather(tf_1, (b + vec2(1.0, 1.0)) * inv), vec4(ref)));
+  return dot(n, w) * 0.25;
+}"""
+SHADOW_END = """  if (r0.y != 0.0) {
+    float near = r7.z < 1.0 ? shadow_pcf(r7.xy, 1.0 - r0.w) : 0.0, far = r7.z > 0.0 ? shadow_pcf(r6.yx, 1.0 - r0.w) : 0.0;
+    r0.x = (far - near) * r7.z + near - c[21].w;
+  }
+  oC0 = r0.xxxx * r0.yyyy + c[21].wwww;"""
+
+
+def shadow_filter(lines):
+    first = lines.index('  if (pc == 22) {')
+    last = next(i for i in range(first, len(lines)) if lines[i] == '    pc = -1;') + 1  # the closing brace
+    old = hashlib.sha1('\n'.join(lines[first:last + 1]).encode()).hexdigest()
+    if old != '347c75834e2cd0c8278b34d2a20ee4a0886551fa':  # what the replacement was made from
+        raise SystemExit('PS 50E37CF263DBED92: the shadow filter changed (%s), check SHADOW_FILTER' % old)
+    main_at = lines.index('void main() {')
+    front = [re.sub(r'c\[255\]\.([xyzw]+)', lambda m: 'vec%d(%s)' % (len(m[1]), ', '.join({'x': '0.0', 'y': '1.0', 'z': '0.25', 'w': '0.0'}[c] for c in m[1])),
+                    s) for s in lines[main_at:first]]
+    return lines[:main_at] + SHADOW_FILTER.split('\n') + front + SHADOW_END.split('\n') + lines[last + 1:]
 
 
 def uam_check(glsl_path, stage):
