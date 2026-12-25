@@ -934,6 +934,9 @@ def cube_shortcut_check():
 # cascades, compared with r0.w and weighted, r7.z between the two, r0.y = how much of the shadow counts. The nine weights
 # are the mean of four bilinear 2x2 filters, so four gathers fetch what 9 point fetches did, and a cascade that has no
 # weight here is not read. The same compares and weights (its c255 holds the literals 0, 1, 0.25).
+# The guest asks for point fetches here, and for linear ones where it takes the weights from the same texture. The renderer
+# has one sampler a texture and takes the last fetch (linear), so up to 0.152 the depths were smoothed before the compare
+# and the shadow edges had teeth. A gather reads the texels as they are: checked against 18 texelFetch on level frames.
 SHADOW_FILTER = """float shadow_pcf(vec2 uv, float ref) {  // ref: 1 - r0.w; the guest compares 1 - texel > r0.w
   vec2 size = tsize[0].zw, inv = 1.0 / size, p = uv * size, f = fract(p), b = p - f;  // b: the corner between the texels b - 1 and b
   vec4 w = vec4((1.0 - f.x) * f.y, f.x * f.y, f.x * (1.0 - f.y), (1.0 - f.x) * (1.0 - f.y));  // textureGather's order

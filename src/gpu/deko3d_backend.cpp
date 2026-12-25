@@ -237,13 +237,15 @@ struct HostImage {
   HostImage* copy = nullptr;    // render target: the resolve destination that holds this target's contents
   HostImage* target = nullptr;  // resolve destination: the render target that has it as `copy`
   uint32_t copy_swap = 0;       // render target: the swap of that resolve
-  bool gone = false;            // resolve destination: its contents went back to a target (TakeOver), this image holds junk
+  bool gone = false;            // resolve destination: its contents went back to a target (TakeOver) or straight into its atlas
+                                // (AtlasOf), this image holds junk
   // Depth target: the depth resolve image with the same depth values (its content_serial then), until a depth write.
   HostImage* saved = nullptr;
   uint32_t saved_serial = 0;
   // Last complete, aligned resolve rectangle, for composing adjacent tiled slices on fetch.
   uint32_t resolve_pitch = 0, resolve_height = 0, resolve_frame = 0, resolve_format = 0, resolve_endian = 0;
   uint32_t composed_child_serial = 0;
+  uint32_t atlas_base = 0, atlas_row = 0;  // a slice of a depth texture: that texture and its first row there (ComposeDepthSlices)
 };
 
 class DkShaderObj : public Shader {
@@ -2490,7 +2492,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
         r->guest_base = 0;
         r->edram_base = r->edram_pitch = 0;
         r->resolve_pitch = r->resolve_height = r->resolve_frame = r->resolve_format = r->resolve_endian = 0;
-        r->composed_child_serial = 0;
+        r->composed_child_serial = r->atlas_base = r->atlas_row = 0;
         return r;
       }
     }
@@ -2688,7 +2690,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
 
   void ReadOfGone(HostImage& image, const DkShaderObj& ps) {
     image.gone = take_over_ = false;
-    Log("texture %08X is read by PS %016llX after a restore took its image: such restores are drawn from now on", image.guest_base,
+    Log("texture %08X is read by PS %016llX but its contents went elsewhere: such restores are drawn from now on, and depth slices copied", image.guest_base,
         (unsigned long long)ps.ucode_data_hash());
   }
 
@@ -2836,7 +2838,9 @@ class Deko3dCommandProcessor : public CommandProcessor {
       const uint32_t rows = std::min(child.resolve_height, parent.height - row);
       // A slice older than the parent's own resolve is the previous frame's (the scene depth: the whole 720 rows
       // are resolved after the depth pass, then the first 384 again; the old second slice must not replace them).
-      if (child.content_serial >= parent.content_serial) {
+      child.atlas_base = parent.guest_base;
+      child.atlas_row = row;
+      if (!child.gone && child.content_serial >= parent.content_serial) {
         parts[count++] = Part{&child, row, rows};
         newest = std::max(newest, child.content_serial);
       }
@@ -2859,6 +2863,20 @@ class Deko3dCommandProcessor : public CommandProcessor {
     std::snprintf(key, sizeof(key), "depthparts %08X %u", parent.guest_base, count);
     LogOnce(key, "composed depth slices at %08X: %ux%u + %u slices (the first %u rows at %08X)", parent.guest_base, parent.width,
             parent.resolve_height, count, parts[0].rows, parts[0].img->guest_base);
+  }
+
+  // The depth texture that the slice `child` belongs to, when a resolve can write its rows there itself: no copy later,
+  // 0.12 ms a shadow slice on the console. The slice's own image then holds junk; nobody reads it in the level, and ReadOfGone
+  // turns this off when somebody does. Off as well: the file dk_no_takeover.
+  HostImage* AtlasOf(const HostImage& child, uint32_t rows) {
+    if (!take_over_ || !child.atlas_base) return nullptr;
+    const auto it = guest_images_.find(child.atlas_base);
+    if (it == guest_images_.end()) return nullptr;
+    HostImage* const a = it->second;
+    return a->depth_resolve && a->resolve_height && a->resolve_height <= child.atlas_row && a->resolve_pitch == a->width && a->width == child.width &&
+                   a->scaled == child.scaled && a->height >= child.atlas_row + rows &&
+                   a->guest_base + a->resolve_pitch * child.atlas_row * 4 == child.guest_base
+               ? a : nullptr;
   }
 
   void ComposeAdjacentResolve(Frame& f, HostImage& parent) {
@@ -3713,15 +3731,19 @@ class Deko3dCommandProcessor : public CommandProcessor {
     if (y + h > src->height) h = y < src->height ? src->height - y : 0;
     if (dx + w > dst->width) w = dx < dst->width ? dst->width - dx : 0;
     if (dy + h > dst->height) h = dy < dst->height ? dst->height - dy : 0;
+    HostImage* const atlas = !dx && !dy && w == dst->width && dest_pitch == w ? AtlasOf(*dst, h) : nullptr;
+    HostImage* const image = atlas ? atlas : dst;
+    const uint32_t top = atlas ? dst->atlas_row : dy;
     const uint32_t slot = w && h ? DescriptorFor(f, src, 0) : UINT32_MAX;
     if (slot == UINT32_MAX) return;
+    dst->gone = atlas != nullptr;
     dkCmdBufBarrier(cmd, to_texture_probe_ ? DkBarrier_None : to_texture_, DkInvalidateFlags_Image);
-    BindTargets(cmd, dst, nullptr);
-    // The triangle's uv spans the viewport: the whole source image, placed so that source x,y lands on dx,dy.
+    BindTargets(cmd, image, nullptr);
+    // The triangle's uv spans the viewport: the whole source image, placed so that source x,y lands on dx,top.
     const float px = src->scaled ? 0.75f : 1.0f;
-    DkViewport vp{(float(dx) - float(x)) * px, (float(dy) - float(y)) * px, float(src->PxUp(src->width)), float(src->PxUp(src->height)), 0.0f, 1.0f};
+    DkViewport vp{(float(dx) - float(x)) * px, (float(top) - float(y)) * px, float(src->PxUp(src->width)), float(src->PxUp(src->height)), 0.0f, 1.0f};
     dkCmdBufSetViewports(cmd, 0, &vp, 1);
-    const DkScissor sc = dst->PxScissor({dx, dy, w, h});
+    const DkScissor sc = image->PxScissor({dx, top, w, h});
     dkCmdBufSetScissors(cmd, 0, &sc, 1);
     DkRasterizerState rs;
     dkRasterizerStateDefaults(&rs);
@@ -3747,9 +3769,9 @@ class Deko3dCommandProcessor : public CommandProcessor {
     dkCmdBufBindTextures(cmd, DkStage_Fragment, 0, &handle, 1);
     dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
     Checkpoint(f, "depth resolve EDRAM %u %ux%u rect %u,%u %ux%u -> %08X %ux%u at %u,%u", edram_base, src->width,
-               src->height, x, y, w, h, info.copy_dest_base, dst->width, dst->height, dx, dy);
+               src->height, x, y, w, h, image->guest_base, image->width, image->height, dx, top);
     dkCmdBufBarrier(cmd, to_texture_probe_ ? DkBarrier_None : to_texture_, DkInvalidateFlags_Image);
-    if (!x && !y && !dx && !dy && w == dst->width && h == dst->height) src->saved = dst, src->saved_serial = serial_;  // DepthIsSaved
+    if (!atlas && !x && !y && !dx && !dy && w == dst->width && h == dst->height) src->saved = dst, src->saved_serial = serial_;  // DepthIsSaved
     if (!dx && !dy && w == dest_pitch && !(w & 31)) {
       dst->resolve_pitch = dest_pitch;
       dst->resolve_height = h;
