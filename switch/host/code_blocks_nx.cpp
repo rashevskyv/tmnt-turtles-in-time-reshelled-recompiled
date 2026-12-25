@@ -6,7 +6,7 @@
 // the size of the code in RAM). Two things differ: only the hot part moves, and the old copy comes back before the game returns
 // to hbloader, whose own unmap needs it (rex_nx_quick_exit).
 //
-// The swap can not run from the code it unmaps: rex_nx_code_swap is the last entry of hot_functions.ld, on a page of its own, so
+// The swap can not run from the code it unmaps: rex_nx_code_swap is the last entry of hot_functions.ld and starts a page, so
 // its address is also the end of the range. No other thread may run: first line of userAppInit, and after the pause at the exit.
 #include <cstdio>
 #include <cstdlib>
