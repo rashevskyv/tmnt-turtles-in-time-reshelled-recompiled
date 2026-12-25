@@ -229,6 +229,11 @@ struct HostImage {
   uint32_t checked_serial = 0;  // the draw serial of the last dirty-page check
   uint32_t guest_base = 0;    // textures and resolve destinations
   uint32_t edram_base = 0, edram_pitch = 0;  // render targets
+  // A resolve without a copy (HandOver): the target's image went to the destination, and the target got the destination's
+  // old image, which does not hold its contents.
+  HostImage* copy = nullptr;    // render target: the resolve destination that holds this target's contents
+  HostImage* target = nullptr;  // resolve destination: the render target that has it as `copy`
+  uint32_t copy_swap = 0;       // render target: the swap of that resolve
   // Last complete, aligned resolve rectangle, for composing adjacent tiled slices on fetch.
   uint32_t resolve_pitch = 0, resolve_height = 0, resolve_frame = 0, resolve_format = 0, resolve_endian = 0;
   uint32_t composed_child_serial = 0;
@@ -593,6 +598,11 @@ class Deko3dCommandProcessor : public CommandProcessor {
     if (no_variants_) Log("dk_no_variants: every draw binds the full pixel shader");
     color_comp_ = access((debug_dir + "dk_no_color_comp").c_str(), F_OK) != 0;
     Log("colour targets: hardware compression %s (file dk_no_color_comp)", color_comp_ ? "on" : "off");
+    hand_over_ = access((debug_dir + "dk_no_handover").c_str(), F_OK) != 0;
+#ifdef TMNT_DK_GL
+    if (std::getenv("TMNT_DK_NO_HANDOVER")) hand_over_ = false;
+#endif
+    Log("resolves of a whole target: %s (file dk_no_handover)", hand_over_ ? "the images change places" : "copied");
     res540_ = rex_nx_setting_res540() != 0;
     Log("screen-sized targets: %s", res540_ ? "960x540 (menu RESOLUTION 540P)" : "1280x720");
     no_stencil_ = access((debug_dir + "dk_no_stencil").c_str(), F_OK) == 0;
@@ -1002,13 +1012,15 @@ class Deko3dCommandProcessor : public CommandProcessor {
     auto surf = regs.Get<reg::RB_SURFACE_INFO>();
     auto depth_info = regs.Get<reg::RB_DEPTH_INFO>();
     uint32_t pitch = EffectivePitch(surf);
+    draw_util::Scissor sc;
+    draw_util::GetScissor(regs, sc, true);
     HostImage* colors[4] = {};
     HostImage* color = nullptr;
     if (mode != xenos::EdramMode::kDepthOnly && !depth_restore) {
       for (uint32_t i = 0; i < 4; i++) {
         if (!((color_mask >> (i * 4)) & 0xF)) continue;
         auto ci = regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[i]);
-        colors[i] = TargetImage(EdramBase(ci), pitch, ColorTargetFormatOf(ci.color_format), false);
+        colors[i] = TargetImage(EdramBase(ci), pitch, ColorTargetFormatOf(ci.color_format), false, sc.offset[1] + sc.extent[1]);
         if (!colors[i]) { skipped_++; return true; }
         if (!color) color = colors[i];
       }
@@ -1028,7 +1040,17 @@ class Deko3dCommandProcessor : public CommandProcessor {
               cf(240, 2), cf(240, 3), cf(241, 0), cf(241, 1), cf(241, 2), cf(241, 3), cf(255, 0), cf(255, 1), cf(511, 0), cf(511, 1), cf(511, 2));
     }
     if (!color && !depth) { skipped_++; return true; }
-    if (!BindTargetSet(cmd, colors, depth)) { skipped_++; return true; }
+    // Contents that went to a resolve destination (HandOver) come back before the draw, unless it overwrites them all: a
+    // screen pass, or the scene's first draw into its three colour targets. Those get no clear, and what they hold from the
+    // frame before is never needed: with the console's EDRAM size this memory belongs to other surfaces in between.
+    bool overwritten = color && color->copy;
+    if (overwritten && dc.z_enable && colors[0] && colors[1] && colors[2]) {
+      for (uint32_t i = 0; i < 4; i++)
+        if (colors[i] && ((colors[i]->copy && colors[i]->copy_swap == swaps_) || !ReplacesColor(regs, i))) overwritten = false;
+    } else if (overwritten) {
+      overwritten = rects && index_count == 3 && !index_buffer_info && OverwritesTarget(regs, *vs, *ps, color_mask, dc, *color);
+    }
+    if (!BindTargetSet(cmd, colors, depth, overwritten)) { skipped_++; return true; }
     uint32_t target_w = color ? color->width : depth->width;
     uint32_t target_h = color ? color->height : depth->height;
 
@@ -1042,8 +1064,6 @@ class Deko3dCommandProcessor : public CommandProcessor {
     const float px = target.scaled ? 0.75f : 1.0f;
     DkViewport vp{float(vi.xy_offset[0]) * px, float(vi.xy_offset[1]) * px, float(vi.xy_extent[0]) * px, float(vi.xy_extent[1]) * px, vi.z_min, vi.z_max};
     dkCmdBufSetViewports(cmd, 0, &vp, 1);
-    draw_util::Scissor sc;
-    draw_util::GetScissor(regs, sc, true);
     DkScissor scissor{sc.offset[0], sc.offset[1], sc.extent[0], sc.extent[1]};
     if (scissor.x + scissor.width > target_w) scissor.width = scissor.x < target_w ? target_w - scissor.x : 0;
     if (scissor.y + scissor.height > target_h) scissor.height = scissor.y < target_h ? target_h - scissor.y : 0;
@@ -1357,6 +1377,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
     }
     phase(5);
 
+    // Only now: a draw skipped above leaves the contents where they are.
+    if (overwritten) for (HostImage* c : colors) if (c) TakeBack(c, true);
     dkCmdBufSetPrimitiveRestart(cmd, restart, restart_index);
     if (index_buffer_info) {
       dkCmdBufBindIdxBuffer(cmd, index_buffer_info->format == xenos::IndexFormat::kInt32 ? DkIdxFormat_Uint32 : DkIdxFormat_Uint16,
@@ -2300,6 +2322,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
   std::vector<HostImage*> free_images_;
   void RecycleImage(HostImage* img) {
     if (!img || img->is_depth) return;
+    if (img->target) TakeBack(img->target, false);
+    if (img->copy) TakeBack(img, true);  // only the link
     img->guest_base = 0;  // the frame's cached texture binds (Frame::TexBind) of this image are stale now
     free_images_.push_back(img);
   }
@@ -2393,34 +2417,149 @@ class Deko3dCommandProcessor : public CommandProcessor {
     return surf.msaa_samples == xenos::MsaaSamples::k4X ? surf.surface_pitch * 2 : surf.surface_pitch;
   }
 
-  HostImage* TargetImage(uint32_t edram_base, uint32_t pitch, DkImageFormat format, bool is_depth) {
+  static uint64_t TargetKey(uint32_t edram_base, uint32_t pitch, bool is_depth) {
+    return (uint64_t(edram_base) << 32) | (uint64_t(pitch) << 1) | (is_depth ? 1 : 0);
+  }
+
+  // `need_rows`: the rows the caller is going to write.
+  HostImage* TargetImage(uint32_t edram_base, uint32_t pitch, DkImageFormat format, bool is_depth, uint32_t need_rows = 0) {
     if (!pitch) return nullptr;
-    uint64_t key = (uint64_t(edram_base) << 32) | (uint64_t(pitch) << 1) | (is_depth ? 1 : 0);
+    const uint64_t key = TargetKey(edram_base, pitch, is_depth);
     auto it = targets_.find(key);
-    if (it != targets_.end()) return it->second;
+    HostImage* const old = it != targets_.end() ? it->second : nullptr;
+    if (old && need_rows <= old->height) return old;
     uint32_t tiles = edram_base < kEdramTiles ? kEdramTiles - edram_base : 0;
     uint32_t rows = tiles ? uint32_t((uint64_t(tiles) * 80 * 16) / pitch) : 0;
     if (rows > kMaxTargetHeight) rows = kMaxTargetHeight;
     if (rows < 16) rows = 16;
+    if (old && rows <= old->height) return old;
+    // A colour target starts with the rows that are drawn, the size of its resolve destination: the two images can change
+    // places (HandOver). It gets all its rows when something reaches below.
+    if (hand_over_ && !is_depth && !old && need_rows >= 16 && need_rows < rows) rows = need_rows;
     // Depth targets get the hardware Z compression (deko3d pickImageMemoryKind: Z24S8 -> NvKind_Z24S8_2CZ, which
     // needs block-linear tiling and an Image memblock: the image pool has both and already hosts the compressed
     // swapchain). No CopyImage takes a depth target; ResolveDepth samples it, which the kind allows (renut §13/§16).
     // Colour targets get the colour compression too, as in every renut port (a memory kind: copies read it right). The
     // file sdmc:/switch/tmnt/dk_no_color_comp turns it off for an A/B.
-    HostImage* img = CreateImage(pitch, rows, format,
+    // A target that grows keeps its format, whoever asks: the first user's, as for one that does not grow.
+    HostImage* img = CreateImage(pitch, rows, old ? old->format : format,
                                  is_depth || color_comp_ ? DkImageFlags_UsageRender | DkImageFlags_HwCompression : DkImageFlags_UsageRender,
                                  is_depth, res540_ && pitch == 1280);  // the screen-sized targets; what is resolved from them follows (GuestImage)
-    if (!img) return nullptr;
+    if (!img) return old;
     img->edram_base = edram_base;
     img->edram_pitch = pitch;
-    targets_.emplace(key, img);
+    targets_[key] = img;
     ClearNewImage(img);
+    if (old) {
+      CopyImage(frames_[frame_], old->copy ? *old->copy : *old, *img, old->width, old->height);
+      Checkpoint(frames_[frame_], "grow EDRAM %u %ux%u -> %u rows", edram_base, old->width, old->height, img->height);
+      RecycleImage(old);
+    }
     Log("%s target: EDRAM base %u pitch %u -> %ux%u image (%u MB in images)", is_depth ? "depth" : "color", edram_base, pitch,
         img->PxUp(img->width), img->PxUp(img->height), images_.used >> 20);
     return img;
   }
 
-  bool BindTargetSet(DkCmdBuf cmd, HostImage* const requested[4], HostImage* depth) {
+  void CopyImage(Frame& f, const HostImage& from, HostImage& to, uint32_t w, uint32_t h) {
+    DkImageView sv, dv;
+    dkImageViewDefaults(&sv, &from.image);
+    dkImageViewDefaults(&dv, &to.image);
+    const DkImageRect sr = from.PxRect(0, 0, w, h), dr = to.PxRect(0, 0, w, h);
+    dkCmdBufBarrier(f.cmdbuf, DkBarrier_Full, DkInvalidateFlags_Image);
+    dkCmdBufCopyImage(f.cmdbuf, &sv, &sr, &dv, &dr, 0);
+    dkCmdBufBarrier(f.cmdbuf, DkBarrier_Full, DkInvalidateFlags_Image);
+  }
+
+  // A whole-image resolve without the copy: the images of the target and of the destination change places. A Checkpoint of
+  // the copy cost 0.4 ms for 1280x720 on the console, and the level has up to seven of them a frame. The contents are now
+  // in `dst` alone. The next write to the target takes them back first (TakeBack), unless it overwrites everything.
+  // Both pointers are updated: `src` stays the target, `dst` the destination.
+  bool HandOver(Frame& f, HostImage*& src, HostImage*& dst) {
+    if (!hand_over_ || src->copy || dst->target || src->width != dst->width || src->height != dst->height ||
+        src->format != dst->format || src->scaled != dst->scaled) return false;
+    HostImage *t = dst, *d = src;
+    targets_[TargetKey(src->edram_base, src->edram_pitch, false)] = t;
+    guest_images_[dst->guest_base] = d;
+    t->edram_base = src->edram_base;
+    t->edram_pitch = src->edram_pitch;
+    d->guest_base = dst->guest_base;
+    d->checked_serial = dst->checked_serial;
+    d->edram_base = d->edram_pitch = 0;
+    t->guest_base = 0;  // the frame's cached texture binds (Frame::TexBind) of this image are stale now
+    t->from_resolve = t->rb_swapped = t->depth_resolve = t->reversed_channels = false;
+    t->content_serial = 0;
+    dkCmdBufBarrier(f.cmdbuf, DkBarrier_Full, DkInvalidateFlags_Image);
+#ifdef TMNT_DK_GL
+    // The PC test host: a target that is wrongly taken for overwritten shows magenta.
+    if (std::getenv("TMNT_DK_MAGENTA")) {
+      BindTargets(f.cmdbuf, t, nullptr);
+      const DkScissor sc = t->PxScissor({0, 0, t->width, t->height});
+      dkCmdBufSetScissors(f.cmdbuf, 0, &sc, 1);
+      const float magenta[4] = {1, 0, 1, 1};
+      dkCmdBufClearColor(f.cmdbuf, 0, DkColorMask_RGBA, magenta);
+    }
+#endif
+    t->copy = d;
+    t->copy_swap = swaps_;
+    d->target = t;
+    src = t;
+    dst = d;
+    return true;
+  }
+
+  // Before a write to a target whose contents went away with a resolve.
+  void TakeBack(HostImage* t, bool overwritten) {
+    HostImage* const from = t->copy;
+    if (!from) return;
+    t->copy = from->target = nullptr;
+    if (overwritten) return;
+    Frame& f = frames_[frame_];
+    CopyImage(f, *from, *t, t->width, t->height);
+    Checkpoint(f, "take back EDRAM %u %ux%u from %08X", t->edram_base, t->width, t->height, from->guest_base);
+  }
+
+  // Blending off, or one that comes to the same: nothing of the old colour is read.
+  static bool ReplacesColor(const RegisterFile& regs, uint32_t rt) {
+    const auto b = regs.Get<reg::RB_BLENDCONTROL>(reg::RB_BLENDCONTROL::rt_register_indices[rt]);
+    return b.color_srcblend == xenos::BlendFactor::kOne && b.color_destblend == xenos::BlendFactor::kZero && b.color_comb_fcn == xenos::BlendOp::kAdd &&
+           b.alpha_srcblend == xenos::BlendFactor::kOne && b.alpha_destblend == xenos::BlendFactor::kZero && b.alpha_comb_fcn == xenos::BlendOp::kAdd;
+  }
+
+  // Does this draw leave nothing of its target's old contents? One opaque rectangle over all of it, without a test or a
+  // discard. The vertex shaders are the game's screen passes: corners 0..1 become the whole viewport.
+  bool OverwritesTarget(const RegisterFile& regs, const DkShaderObj& vs, const DkShaderObj& ps, uint32_t color_mask,
+                        reg::RB_DEPTHCONTROL dc, const HostImage& t) {
+    switch (vs.ucode_data_hash()) {
+      case 0x6C107434C03AFD60ull: case 0x144C897F3E2BE66Aull: case 0x603C5AF3687A4F18ull: case 0x09B6F46152848571ull:
+      case 0xAD70A8B80F686C38ull: case 0xF040DD1302128778ull: case 0x72DB9F8BAA27C2B0ull: case 0x3B26B92710CBCEA8ull: break;
+      default: return false;
+    }
+    const auto cc = regs.Get<reg::RB_COLORCONTROL>();
+    if (regs.Get<reg::VGT_INDX_OFFSET>().indx_offset || color_mask != 0xF || dc.z_enable || dc.stencil_enable || ps.kills_pixels() || cc.alpha_test_enable || cc.alpha_to_mask_enable ||
+        !ReplacesColor(regs, 0))
+      return false;
+    draw_util::Scissor sc;
+    draw_util::GetScissor(regs, sc, true);
+    draw_util::ViewportInfo vi;
+    draw_util::GetHostViewportInfo(regs, 1, 1, true, t.width, t.height, false, dc, false, false, false, vi);
+    if (sc.offset[0] || sc.offset[1] || sc.extent[0] < t.width || sc.extent[1] < t.height || vi.xy_offset[0] || vi.xy_offset[1] ||
+        vi.xy_extent[0] < t.width || vi.xy_extent[1] < t.height) return false;
+    const auto& vb = vs.vertex_bindings()[0];
+    const auto fetch = regs.GetVertexFetch(vb.fetch_constant);
+    if (fetch.size < vb.stride_words * 3 || fetch.endian != xenos::Endian::k8in32) return false;
+    const uint32_t* w = reinterpret_cast<const uint32_t*>(memory_->TranslatePhysical(fetch.address << 2)) + vb.attributes[0].fetch_instr.attributes.offset;
+    uint32_t corners = 0;
+    for (uint32_t v = 0; v < 3; v++, w += vb.stride_words) {
+      const uint32_t x = __builtin_bswap32(w[0]), y = __builtin_bswap32(w[1]), z = __builtin_bswap32(w[2]);
+      if ((x && x != 0x3F800000) || (y && y != 0x3F800000) || z > 0x3F800000) return false;  // x, y: 0.0f or 1.0f; z: not clipped
+      corners |= 1u << ((x ? 1 : 0) + (y ? 2 : 0));
+    }
+    return std::popcount(corners) == 3;
+  }
+
+  // `overwritten`: the caller's draw leaves nothing of the old contents of the colour targets. The caller drops the links.
+  bool BindTargetSet(DkCmdBuf cmd, HostImage* const requested[4], HostImage* depth, bool overwritten = false) {
+    if (!overwritten) for (uint32_t i = 0; i < 4; i++) if (requested[i]) TakeBack(requested[i], false);
     HostImage* colors[4] = {requested[0], requested[1], requested[2], requested[3]};
     uint32_t count = 0;
     HostImage* size_ref = nullptr;
@@ -2461,9 +2600,10 @@ class Deko3dCommandProcessor : public CommandProcessor {
     return true;
   }
 
-  void BindTargets(DkCmdBuf cmd, HostImage* color, HostImage* depth) {
+  void BindTargets(DkCmdBuf cmd, HostImage* color, HostImage* depth, bool overwritten = false) {
     HostImage* colors[4] = {color, nullptr, nullptr, nullptr};
-    BindTargetSet(cmd, colors, depth);
+    BindTargetSet(cmd, colors, depth, overwritten);
+    if (overwritten && color) TakeBack(color, true);
   }
 
   // The slices of a depth texture resolved one by one (the scene depth: 384 + 336 rows at 1F360000 / 1F540000; the
@@ -2552,6 +2692,9 @@ class Deko3dCommandProcessor : public CommandProcessor {
   HostImage* GuestImage(Frame& f, uint32_t base, uint32_t width, uint32_t height, DkImageFormat format, bool at_least,
                         uint32_t create_w = 0, uint32_t create_h = 0, int scaled = -1) {
     if (!width || !height) { Log("invalid guest image %08X %ux%u", base, width, height); return nullptr; }
+    // A resolve destination that changes places with a target (HandOver) has the target's compression.
+    const uint32_t flags = at_least && hand_over_ && color_comp_ && format != DkImageFormat_R32_Float
+                               ? DkImageFlags_UsageRender | DkImageFlags_HwCompression : DkImageFlags_UsageRender;
     auto it = guest_images_.find(base);
     if (it != guest_images_.end()) {
       HostImage* img = it->second;
@@ -2560,7 +2703,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
         // The memory was reused with another format (a texture over an old resolve destination or the
         // reverse): a new image. ponytail: the old image's pool memory is not reclaimed (bump pool);
         // a free list when the pool fills in a stage.
-        HostImage* fresh = CreateImage(std::max(width, create_w), std::max(height, create_h), format, DkImageFlags_UsageRender, false, scaled == 1);
+        HostImage* fresh = CreateImage(std::max(width, create_w), std::max(height, create_h), format, flags, false, scaled == 1);
         if (!fresh) return nullptr;
         fresh->guest_base = base;
         if (create_w || create_h || rescaled) ClearNewImage(fresh);
@@ -2579,7 +2722,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
         width = std::max(width, img->width);
         height = std::max(height, img->height);
       }
-      HostImage* resized = CreateImage(width, height, img->format, DkImageFlags_UsageRender, false, img->scaled);
+      HostImage* resized = CreateImage(width, height, img->format, flags, false, img->scaled);
       if (!resized) return at_least ? img : nullptr;
       if (!img->from_resolve) {
         // An uploaded texture whose memory now holds a texture of another size (the game reuses sprite memory:
@@ -2622,8 +2765,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
       RecycleImage(img);  // gh: its pool memory is reused by the next request of its size
       return resized;
     }
-    HostImage* img = CreateImage(std::max(width, create_w), std::max(height, create_h), format,
-                                 DkImageFlags_UsageRender, false, scaled == 1);
+    HostImage* img = CreateImage(std::max(width, create_w), std::max(height, create_h), format, flags, false, scaled == 1);
     if (!img) return nullptr;
     img->guest_base = base;
     guest_images_.emplace(base, img);
@@ -2946,6 +3088,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
   bool UploadTexture(Frame& f, HostImage& img, const TextureInfo& info, const TexSource& s, xenos::Endian endian,
                      uint32_t layer = 0, uint32_t mip = 0) {
     const SlowScope slow{this, "UploadTexture", s.address};
+    if (img.target) TakeBack(img.target, false);
     const FormatInfo* fi = info.format_info();
     const uint32_t width = s.width, height = s.height;
     if (!width || !height || width > img.width || height > img.height) {
@@ -3281,7 +3424,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
       HostImage* color_img = nullptr;
       HostImage* depth_img = nullptr;
       if (mode == xenos::EdramMode::kColorDepth) {
-        color_img = TargetImage(EdramBase(color_info), pitch, ColorTargetFormatOf(color_info.color_format), false);
+        color_img = TargetImage(EdramBase(color_info), pitch, ColorTargetFormatOf(color_info.color_format), false, sc.y + sc.height);
         depth_img = TargetImage(EdramBase(depth_info), pitch, DkImageFormat_Z24S8, true);
       } else if (mode == xenos::EdramMode::kDepthOnly) {
         // Depth-only through the alias: the XDK fills a color surface's EDRAM this way too.
@@ -3292,7 +3435,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
         if (!color_img || targets_.count(key | 1)) depth_img = TargetImage(EdramBase(depth_info), pitch, DkImageFormat_Z24S8, true);
       }
       if (!color_img && !depth_img) continue;
-      BindTargets(cmd, color_img, depth_img);
+      BindTargets(cmd, color_img, depth_img, color_img && !sc.x && !sc.y && sc.width >= color_img->width && sc.height >= color_img->height);
       uint32_t w = color_img ? color_img->width : depth_img->width, h = color_img ? color_img->height : depth_img->height;
       if (sc.x >= w || sc.y >= h) continue;
       if (sc.x + sc.width > w) sc.width = w - sc.x;
@@ -3422,10 +3565,12 @@ class Deko3dCommandProcessor : public CommandProcessor {
       return true;
     }
     uint32_t src_pitch = info.color_edram_info.pitch_tiles * 80;
-    HostImage* src = TargetImage(edram_base, src_pitch, DkImageFormat_RGBA8_Unorm, false);
-    if (!src) return true;
     uint32_t x = info.coordinate_info.edram_offset_x_div_8 * 8, y = info.coordinate_info.edram_offset_y_div_8 * 8;
     uint32_t w = info.coordinate_info.width_div_8 * 8, h = info.height_div_8 * 8;
+    // The rows come in steps of 8: a target of 180 drawn rows does not grow for a resolve of 184.
+    const uint32_t slack = targets_.count(TargetKey(edram_base, src_pitch, false)) ? 7 : 0;
+    HostImage* src = TargetImage(edram_base, src_pitch, DkImageFormat_RGBA8_Unorm, false, y + h - std::min(slack, y + h));
+    if (!src) return true;
     auto src_format = xenos::ColorRenderTargetFormat(info.color_edram_info.format);
     const bool packed = src->format == DkImageFormat_RGB10A2_Unorm &&
                         src_format == xenos::ColorRenderTargetFormat::k_2_10_10_10 &&
@@ -3454,6 +3599,11 @@ class Deko3dCommandProcessor : public CommandProcessor {
     HostImage* dst = GuestImage(f, info.copy_dest_base, dx + w, dy + h,
                                 packed ? DkImageFormat_RGB10A2_Unorm : DkImageFormat_RGBA8_Unorm, true, 0, 0, src->scaled);
     if (!dst) return true;
+    const bool whole = !x && !y && !dx && !dy && w >= src->width && h >= src->height && src->width == dst->width && src->height == dst->height;
+    // `dst` may hold the contents of a target: of this one (the same resolve again), or of another one, which needs them back.
+    bool done = whole && src->copy == dst;
+    if (!done && dst->target) TakeBack(dst->target, false);
+    if (!done && whole) done = HandOver(f, src, dst);
     dst->from_resolve = true;
     dst->depth_resolve = false;
     // RB_COPY_DEST_INFO swap exchanges R and B in the written texels. The image keeps the target's channels: see
@@ -3474,12 +3624,14 @@ class Deko3dCommandProcessor : public CommandProcessor {
     if (dx + w > dst->width) w = dx < dst->width ? dst->width - dx : 0;
     if (dy + h > dst->height) h = dy < dst->height ? dst->height - dy : 0;
     if (w && h) {
-      DkImageView sv, dv;
-      dkImageViewDefaults(&sv, &src->image);
-      dkImageViewDefaults(&dv, &dst->image);
-      const DkImageRect sr = src->PxRect(x, y, w, h), dr = dst->PxRect(dx, dy, w, h);  // multiples of 8: the same size in both
-      dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
-      dkCmdBufCopyImage(cmd, &sv, &sr, &dv, &dr, 0);
+      if (!done) {
+        DkImageView sv, dv;
+        dkImageViewDefaults(&sv, &(src->copy ? src->copy : src)->image);
+        dkImageViewDefaults(&dv, &dst->image);
+        const DkImageRect sr = src->PxRect(x, y, w, h), dr = dst->PxRect(dx, dy, w, h);  // multiples of 8: the same size in both
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        dkCmdBufCopyImage(cmd, &sv, &sr, &dv, &dr, 0);
+      }
       if (!dx && !dy && w == dest_pitch && !(w & 31)) {
         dst->resolve_pitch = dest_pitch;
         dst->resolve_height = h;
@@ -3487,11 +3639,11 @@ class Deko3dCommandProcessor : public CommandProcessor {
         dst->resolve_format = uint32_t(info.copy_dest_info.copy_dest_format);
         dst->resolve_endian = uint32_t(info.copy_dest_info.copy_dest_endian);
       }
-      Checkpoint(f, "resolve EDRAM %u %ux%u rect %u,%u %ux%u -> %08X %ux%u at %u,%u", edram_base, src->width, src->height, x, y, w, h, info.copy_dest_base, dst->width, dst->height, dx, dy);
-      dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+      Checkpoint(f, "%s EDRAM %u %ux%u rect %u,%u %ux%u -> %08X %ux%u at %u,%u", done ? "hand over" : "resolve", edram_base, src->width, src->height, x, y, w, h, info.copy_dest_base, dst->width, dst->height, dx, dy);
+      if (!done) dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
     }
     if (info.IsClearingColor()) {
-      BindTargets(cmd, src, nullptr);
+      BindTargets(cmd, src, nullptr, whole);
       const DkScissor sc = src->PxScissor({x, y, w, h});
       dkCmdBufSetScissors(cmd, 0, &sc, 1);
       uint32_t c = info.rb_color_clear;
@@ -3619,6 +3771,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
   bool no_variants_ = false;  // the file dk_no_variants: no pixel shader variants (IssueDrawImpl)
   bool res540_ = false;       // menu RESOLUTION 540P, read once at start (HostImage::scaled)
   bool color_comp_ = true;    // colour targets with the hardware compression (TargetImage)
+  bool hand_over_ = true;     // a resolve of a whole target without a copy (HandOver)
   bool no_stencil_ = false;   // the file dk_no_stencil: no stencil test, stencil-only draws skipped (IssueDrawImpl)
 #ifndef TMNT_DK_GL
   // Port menu RECORD 5 SEC (nx_menu.cpp, switch/host/frame_recorder.cpp, from hcu-switch): the 1920x1080 guest front buffer of each
