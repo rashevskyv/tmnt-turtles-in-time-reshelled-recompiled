@@ -606,6 +606,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
     if (std::getenv("TMNT_DK_NO_HANDOVER")) hand_over_ = false;
 #endif
     Log("resolves of a whole target: %s (file dk_no_handover)", hand_over_ ? "the images change places" : "copied");
+    if (access((debug_dir + "dk_full_barriers").c_str(), F_OK) == 0) to_texture_ = DkBarrier_Full;
+    Log("a target becomes a texture: %s barrier (file dk_full_barriers)", to_texture_ == DkBarrier_Full ? "full" : "fragment");
     res540_ = rex_nx_setting_res540() != 0;
     Log("screen-sized targets: %s", res540_ ? "960x540 (menu RESOLUTION 540P)" : "1280x720");
     no_stencil_ = access((debug_dir + "dk_no_stencil").c_str(), F_OK) == 0;
@@ -2508,7 +2510,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     t->guest_base = 0;  // the frame's cached texture binds (Frame::TexBind) of this image are stale now
     t->from_resolve = t->rb_swapped = t->depth_resolve = t->reversed_channels = false;
     t->content_serial = 0;
-    dkCmdBufBarrier(f.cmdbuf, DkBarrier_Full, DkInvalidateFlags_Image);
+    dkCmdBufBarrier(f.cmdbuf, to_texture_, DkInvalidateFlags_Image);
 #ifdef TMNT_DK_GL
     // The PC test host: a target that is wrongly taken for overwritten shows magenta.
     if (std::getenv("TMNT_DK_MAGENTA")) {
@@ -3549,7 +3551,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     if (dy + h > dst->height) h = dy < dst->height ? dst->height - dy : 0;
     const uint32_t slot = w && h ? DescriptorFor(f, src, 0) : UINT32_MAX;
     if (slot == UINT32_MAX) return;
-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    dkCmdBufBarrier(cmd, to_texture_, DkInvalidateFlags_Image);
     BindTargets(cmd, dst, nullptr);
     // The triangle's uv spans the viewport: the whole source image, placed so that source x,y lands on dx,dy.
     const float px = src->scaled ? 0.75f : 1.0f;
@@ -3582,7 +3584,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
     Checkpoint(f, "depth resolve EDRAM %u %ux%u rect %u,%u %ux%u -> %08X %ux%u at %u,%u", edram_base, src->width,
                src->height, x, y, w, h, info.copy_dest_base, dst->width, dst->height, dx, dy);
-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    dkCmdBufBarrier(cmd, to_texture_, DkInvalidateFlags_Image);
     if (!x && !y && !dx && !dy && w == dst->width && h == dst->height) src->saved = dst, src->saved_serial = serial_;  // DepthIsSaved
     if (!dx && !dy && w == dest_pitch && !(w & 31)) {
       dst->resolve_pitch = dest_pitch;
@@ -3820,6 +3822,10 @@ class Deko3dCommandProcessor : public CommandProcessor {
   bool res540_ = false;       // menu RESOLUTION 540P, read once at start (HostImage::scaled)
   bool color_comp_ = true;    // colour targets with the hardware compression (TargetImage)
   bool hand_over_ = true;     // a resolve of a whole target without a copy (HandOver)
+  // Between drawing to an image and a pixel shader that reads it. The full barrier also stops the reading of commands and
+  // waits for the host engine; about 32 a level frame. This one waits for the 3D engine and drops the texture cache, which
+  // is all a shader needs. Copies go through another engine: they keep the full one.
+  DkBarrier to_texture_ = DkBarrier_Fragments;
   bool no_stencil_ = false;   // the file dk_no_stencil: no stencil test, stencil-only draws skipped (IssueDrawImpl)
 #ifndef TMNT_DK_GL
   // Port menu RECORD 5 SEC (nx_menu.cpp, switch/host/frame_recorder.cpp, from hcu-switch): the 1920x1080 guest front buffer of each

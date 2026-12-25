@@ -92,6 +92,7 @@ target_sources(tmnt PRIVATE
     ${TMNT_SWITCH_HOST}/gpu_wait_nx.cpp
     ${TMNT_SWITCH_HOST}/menu_buttons_nx.cpp
     ${TMNT_SWITCH_HOST}/edram_nx.cpp
+    ${TMNT_SWITCH_HOST}/guest_calls_nx.cpp
     ${TMNT_SWITCH_HOST}/code_blocks_nx.cpp
     ${TMNT_SWITCH_HOST}/guest_times_nx.cpp
     ${TMNT_SWITCH_HOST}/switch_compat.c

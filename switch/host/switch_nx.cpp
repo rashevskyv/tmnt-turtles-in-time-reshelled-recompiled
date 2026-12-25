@@ -780,8 +780,8 @@ void open_log() {
     std::fclose(stderr);
     stderr = stdout;
     log_flush_running = true;
-    // Above the game's threads, on core 0 (never core 3). It sleeps between flushes.
-    if (R_SUCCEEDED(threadCreate(&log_flush_thread, log_flush_loop, nullptr, nullptr, 0x4000, 0x20, 0))) {
+    // Above the game's threads. Not on core 0: the main thread runs there, and it is the limit in a fight (never core 3).
+    if (R_SUCCEEDED(threadCreate(&log_flush_thread, log_flush_loop, nullptr, nullptr, 0x4000, 0x20, 2))) {
         threadStart(&log_flush_thread);
     }
     {
@@ -805,7 +805,7 @@ void open_log() {
     rex_nx_waitprof = access("sdmc:/switch/tmnt/prof", F_OK) == 0;
     std::printf("[nx] wait profile and PC sampler %s\n", rex_nx_waitprof ? "on (file sdmc:/switch/tmnt/prof)" : "off (file sdmc:/switch/tmnt/prof turns them on)");
     sampler_running = rex_nx_waitprof;
-    if (sampler_running && R_SUCCEEDED(threadCreate(&sampler_thread, sampler_loop, nullptr, nullptr, 0x4000, 0x1C, 0))) {
+    if (sampler_running && R_SUCCEEDED(threadCreate(&sampler_thread, sampler_loop, nullptr, nullptr, 0x4000, 0x1C, 2))) {
         threadStart(&sampler_thread);
     }
 }
