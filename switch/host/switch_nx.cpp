@@ -1150,6 +1150,28 @@ extern "C" void userAppExit(void) {
 // paused there; if the loop does not take it within 2 s, that thread ends the process the old way.
 extern "C" const char* rex_nx_exit_request(void) { return exit_request.load(); }
 
+// Kefir Hub's own title, the icon on the HOME menu (KEFIR_HUB_FORWARDER_TID in its source). A game started from the Hub runs
+// in that title's process. The system can start the title anew and end this process itself: the Hub gets a clean process, and
+// the way back through hbloader with paused threads (it hung at least once, 0.154) is not needed. Only when this process is
+// that title, or when a bench run asks for the Hub; a refusal changes nothing. File exit_loader = always hbloader.
+bool rex_nx_exit_to_hub = false;  // nx_input_driver.cpp: the bench file names the Hub
+static void restart_hub() {
+    constexpr u64 kHubTitle = 0x05C838DF22834000;
+    u64 own = 0;
+    svcGetInfo(&own, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0);
+    if ((own != kHubTitle && !rex_nx_exit_to_hub) || access("sdmc:/switch/tmnt/exit_loader", F_OK) == 0) return;
+    userAppExit();
+    std::printf("[nx] exit: title %016llX, the system is asked for Kefir Hub's\n", (unsigned long long)own);
+    std::fflush(stdout);
+    fsync(fileno(stdout));  // the system may end this process at once
+    const Result rc = appletRequestLaunchApplication(kHubTitle, nullptr);
+    if (R_SUCCEEDED(rc)) {
+        svcSleepThread(5'000'000'000LL);
+        svcExitProcess();
+    }
+    std::printf("[nx] exit: the request for the Hub failed: 0x%X\n", rc);
+}
+
 extern "C" [[noreturn]] void rex_nx_quick_exit(const char* why, bool to_menu) {
     if (to_menu && loader_return && threadGetSelf() != main_thread) {
         exit_request.store(why);
@@ -1159,6 +1181,7 @@ extern "C" [[noreturn]] void rex_nx_quick_exit(const char* why, bool to_menu) {
     if (exit_claimed.exchange(true))
         for (;;) svcSleepThread(INT64_MAX);  // another thread is on its way out
     exit_start = armGetSystemTick();
+    if (to_menu) restart_hub();
     // Less room than a game needs: the HOME menu, so the next start gets a new process.
     const bool room = thread_room("exit") >= 40;
     bool to_loader = to_menu && loader_return && threadGetSelf() == main_thread && !nx_threads_full && room;
