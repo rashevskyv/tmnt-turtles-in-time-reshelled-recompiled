@@ -602,6 +602,9 @@ class Deko3dCommandProcessor : public CommandProcessor {
     gpu_checkpoints_ = access((debug_dir + "dk_gpu_checkpoints").c_str(), F_OK) == 0;
 #ifndef TMNT_DK_GL
     trail_ = access((debug_dir + "dk_trail").c_str(), F_OK) == 0;
+#else
+    // The PC test host: TMNT_DK_TRAIL=<path prefix> writes the step list of every 20th level frame (the times mean nothing).
+    if (const char* prefix = std::getenv("TMNT_DK_TRAIL")) { trail_ = true; debug_dir_ = prefix; }
 #endif
     missing_dir_ = shader_dir_ + "missing/";
 #ifndef TMNT_DK_GL
@@ -2115,6 +2118,10 @@ class Deko3dCommandProcessor : public CommandProcessor {
     // "GPU trail off" line gives the trail's own cost. A later fault needs the dk_gpu_checkpoints file.
     if (trail_ && f.draw_log.size() >= 100) {
       ++trail_frames_;
+#ifdef TMNT_DK_GL
+      if (trail_frames_ == 80) trail_frames_ = 0;  // never off
+      if (finished && trail_frames_ % 20 == 0) WriteStepTimes(f, 0);
+#endif
       if (finished && (trail_frames_ == 20 || trail_frames_ == 60)) WriteStepTimes(f, trail_frames_ == 20 ? 0 : 1);
       if (trail_frames_ == 100) {
         trail_ = false;
@@ -3278,9 +3285,11 @@ class Deko3dCommandProcessor : public CommandProcessor {
         depth_img = TargetImage(EdramBase(depth_info), pitch, DkImageFormat_Z24S8, true);
       } else if (mode == xenos::EdramMode::kDepthOnly) {
         // Depth-only through the alias: the XDK fills a color surface's EDRAM this way too.
-        auto it = targets_.find((uint64_t(EdramBase(depth_info)) << 32) | (uint64_t(pitch) << 1));
+        // With an image of each kind at this base the clear cannot tell which one the guest means: both get it, as in EDRAM.
+        const uint64_t key = (uint64_t(EdramBase(depth_info)) << 32) | (uint64_t(pitch) << 1);
+        auto it = targets_.find(key);
         if (it != targets_.end()) color_img = it->second;
-        else depth_img = TargetImage(EdramBase(depth_info), pitch, DkImageFormat_Z24S8, true);
+        if (!color_img || targets_.count(key | 1)) depth_img = TargetImage(EdramBase(depth_info), pitch, DkImageFormat_Z24S8, true);
       }
       if (!color_img && !depth_img) continue;
       BindTargets(cmd, color_img, depth_img);
