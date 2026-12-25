@@ -2551,13 +2551,26 @@ class Deko3dCommandProcessor : public CommandProcessor {
                         reg::RB_DEPTHCONTROL dc, const HostImage& t) {
     switch (vs.ucode_data_hash()) {
       case 0x6C107434C03AFD60ull: case 0x144C897F3E2BE66Aull: case 0x603C5AF3687A4F18ull: case 0x09B6F46152848571ull:
-      case 0xAD70A8B80F686C38ull: case 0xF040DD1302128778ull: case 0x72DB9F8BAA27C2B0ull: case 0x3B26B92710CBCEA8ull: break;
+      case 0xAD70A8B80F686C38ull: case 0xF040DD1302128778ull: case 0x72DB9F8BAA27C2B0ull: case 0x3B26B92710CBCEA8ull:
+      case 0x4486785457CA26D2ull: break;
       default: return false;
     }
     const auto cc = regs.Get<reg::RB_COLORCONTROL>();
-    // The edge pass marks the pixels it draws in the stencil, and the pass after it (VS F040DD1302128778) fills the others.
+    // The guest's colour restore: corners 0..1 become the pixels c240.xy + c240.zw at z 0, without the viewport.
+    const bool restore = vs.ucode_data_hash() == 0x4486785457CA26D2ull;
+    if (restore) {
+      auto c240 = [&](uint32_t k) { return regs.Get<float>(XE_GPU_REG_SHADER_CONSTANT_000_X + 240 * 4 + k); };
+      const auto window = regs.Get<reg::PA_SC_WINDOW_OFFSET>();
+      if ((regs.Get<reg::PA_CL_VTE_CNTL>().value & 0x3F) || window.window_x_offset || window.window_y_offset || c240(0) < t.width || c240(1) < t.height || c240(2) != 0.0f || c240(3) != 0.0f)
+        return false;
+    }
+    // A stencil test that every pixel passes keeps no old colour.
+    const bool tests = dc.stencil_enable && (dc.stencilfunc != xenos::CompareFunction::kAlways ||
+                                             (dc.backface_enable && dc.stencilfunc_bf != xenos::CompareFunction::kAlways));
+    // The edge pass marks the pixels it draws in the stencil (cleared to 03 right before), and the pass after it
+    // (VS F040DD1302128778, EQUAL 03) fills the ones it discards.
     const bool edges = vs.ucode_data_hash() == 0xAD70A8B80F686C38ull;
-    if (regs.Get<reg::VGT_INDX_OFFSET>().indx_offset || color_mask != 0xF || dc.z_enable || (!edges && (dc.stencil_enable || ps.kills_pixels())) || cc.alpha_test_enable || cc.alpha_to_mask_enable ||
+    if (regs.Get<reg::VGT_INDX_OFFSET>().indx_offset || color_mask != 0xF || dc.z_enable || tests || (!edges && ps.kills_pixels()) || cc.alpha_test_enable || cc.alpha_to_mask_enable ||
         !ReplacesColor(regs, 0))
       return false;
     draw_util::Scissor sc;
@@ -2573,7 +2586,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     uint32_t corners = 0;
     for (uint32_t v = 0; v < 3; v++, w += vb.stride_words) {
       const uint32_t x = __builtin_bswap32(w[0]), y = __builtin_bswap32(w[1]), z = __builtin_bswap32(w[2]);
-      if ((x && x != 0x3F800000) || (y && y != 0x3F800000) || z > 0x3F800000) return false;  // x, y: 0.0f or 1.0f; z: not clipped
+      if ((x && x != 0x3F800000) || (y && y != 0x3F800000) || (z > 0x3F800000 && !restore)) return false;  // x, y: 0.0f or 1.0f; z: not clipped
       corners |= 1u << ((x ? 1 : 0) + (y ? 2 : 0));
     }
     return std::popcount(corners) == 3;
@@ -3471,8 +3484,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
       Checkpoint(f, "clear EDRAM color=%u depth=%u rect %u,%u %ux%u", EdramBase(color_info), EdramBase(depth_info), sc.x, sc.y, sc.width, sc.height);
       {
         char key[96];
-        std::snprintf(key, sizeof(key), "clear %u %u %u %u %u %u %u %u", uint32_t(mode), EdramBase(color_info), EdramBase(depth_info), pitch,
-                      sc.x, sc.y, sc.width, sc.height);
+        std::snprintf(key, sizeof(key), "clear %u %u %u %u %u %u %u %u %02X%02X", uint32_t(mode), EdramBase(color_info), EdramBase(depth_info), pitch,
+                      sc.x, sc.y, sc.width, sc.height, stencil_ref, stencil_mask);
         LogOnce(key, "clear %s%s at EDRAM %u/%u pitch %u: rect %u,%u %ux%u color %g %g %g %g z %g stencil %02X mask %02X (alias x%u)",
                 color_img ? "color" : "", depth_img ? " depth" : "", EdramBase(color_info), EdramBase(depth_info), pitch, sc.x, sc.y,
                 sc.width, sc.height, color[0], color[1], color[2], color[3], z, stencil_ref, stencil_mask, scale);
