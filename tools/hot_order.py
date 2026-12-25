@@ -37,7 +37,8 @@ PAD = 0x200000 * 5 // 4  # a quarter more: the sizes change with the compiler fl
 
 
 def line(n):
-    return '  *(.text.%s%s)' % ('__imp__' if n.startswith('sub_') else '', n)
+    """The section of a function: the generated ones (guest code and its register helpers, a copy per module) have a prefix."""
+    return '  *(.text.%s%s)' % ('__imp__' if n.startswith(('sub_', '__rest', '__save')) else '', n.replace('.localalias', ''))
 
 
 def main():
