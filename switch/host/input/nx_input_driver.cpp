@@ -104,17 +104,21 @@ uint16_t BenchPad(int16_t* lx, int16_t* ly) {
     g_bench.on = false;
     std::printf("[nx] bench: %s, swap #%u\n", g_bench.level_ms ? "done" : "NO LEVEL in 240 s", rex_nx_swaps);
     if (g_bench.next[0]) std::printf("[nx] bench: next %s: 0x%X\n", g_bench.next, envSetNextLoad(g_bench.next, g_bench.next));
-    if (__gcov_dump) {  // TMNT_PGO=gen (switch/switch.cmake): the branch counts of this run
+    if (__gcov_dump && g_bench.level_ms) {  // TMNT_PGO=gen (switch/switch.cmake): the branch counts of this run, not of a stay in the menus
       mkdir("sdmc:/switch/tmnt/gcda", 0777);
       __gcov_dump();
       std::printf("[nx] bench: the profile is written, %llu ms\n", (unsigned long long)(NowMs() - now));
     }
     rex_nx_quick_exit(g_bench.why, true);
   }
-  if (!level) {  // one button for 0.3 s, then a step to the right, every 2.5 s; in menus the 360's B confirms (menu_buttons_nx.cpp)
+  if (!level) {
+    // As lvl2.sh, every 2.5 s: START on the title (else B), then B, then a step to the right. In menus the 360's B confirms
+    // (menu_buttons_nx.cpp). The B after START is needed: the menu behind the title has as many draws as the title and does
+    // not take START. Without it a run stood there for 50 s, 200 s or to its end.
     const uint64_t t = now % 2500;
     if (t >= 1000 && t < 1800) *lx = 32767;
-    return t >= 300 ? 0 : draws >= 45 && draws <= 60 ? X_INPUT_GAMEPAD_START : X_INPUT_GAMEPAD_B;
+    if (t < 300 && draws >= 45 && draws <= 60) return X_INPUT_GAMEPAD_START;
+    return t < 300 || (t >= 500 && t < 800) ? X_INPUT_GAMEPAD_B : 0;
   }
   // 1.5 s to the right (and up or down, in turn), then blows, a jump and a blow.
   const uint64_t t = (now - g_bench.level_ms) % 4000, round = (now - g_bench.level_ms) / 4000;
