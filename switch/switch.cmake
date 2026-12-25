@@ -106,7 +106,10 @@ target_link_options(tmnt PRIVATE
     -Wl,--wrap=nvGpuChannelKickoff
     -Wl,--wrap=nvGpuChannelAppendEntry
     -Wl,-u,vk_icdGetInstanceProcAddr
+    # The functions the console profile meets lie side by side: fewer instruction TLB misses (tools/hot_order.py).
+    -Wl,--section-ordering-file=${CMAKE_CURRENT_LIST_DIR}/hot_functions.ld
 )
+set_property(TARGET tmnt APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/hot_functions.ld)
 # zstd, expat and zlib from devkitPro portlibs (the SDK links them on Linux through the system).
 # deko3dd (the debug library) reports every error through the device's debug callback before it aborts; the release
 # library aborts silently (console 0.67: User Break 0x367 = DkResult_Fail with no message).
