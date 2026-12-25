@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <malloc.h>
+#include <unistd.h>
 
 #include <switch.h>
 
@@ -93,6 +94,7 @@ extern "C" void rex_nx_code_blocks(void) {
     };
     const Handle self = envGetOwnProcessHandle();
     const u64 va = reinterpret_cast<u64>(&_start), size = reinterpret_cast<u64>(&rex_nx_code_swap) - va;
+    if (access("sdmc:/switch/tmnt/nocodeblocks", F_OK) == 0) return stay("switched off by sdmc:/switch/tmnt/nocodeblocks", 0);
     if (self == INVALID_HANDLE) return stay("no process handle from the loader", 0);
     if ((va | size) & 0xFFF || size > 32 * 1024 * 1024) return stay("the hot functions are not in front of the code", size);
     // The loader's copy is the start of the heap, lent to the kernel. A wrong guess changes nothing: the unmap compares the pages.

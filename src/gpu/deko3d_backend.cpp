@@ -234,6 +234,9 @@ struct HostImage {
   HostImage* copy = nullptr;    // render target: the resolve destination that holds this target's contents
   HostImage* target = nullptr;  // resolve destination: the render target that has it as `copy`
   uint32_t copy_swap = 0;       // render target: the swap of that resolve
+  // Depth target: the depth resolve image with the same depth values (its content_serial then), until a depth write.
+  HostImage* saved = nullptr;
+  uint32_t saved_serial = 0;
   // Last complete, aligned resolve rectangle, for composing adjacent tiled slices on fetch.
   uint32_t resolve_pitch = 0, resolve_height = 0, resolve_frame = 0, resolve_format = 0, resolve_endian = 0;
   uint32_t composed_child_serial = 0;
@@ -1040,6 +1043,10 @@ class Deko3dCommandProcessor : public CommandProcessor {
               cf(240, 2), cf(240, 3), cf(241, 0), cf(241, 1), cf(241, 2), cf(241, 3), cf(255, 0), cf(255, 1), cf(511, 0), cf(511, 1), cf(511, 2));
     }
     if (!color && !depth) { skipped_++; return true; }
+    if (depth_restore && DepthIsSaved(regs, *ps, *depth, sc)) {
+      LogOnce("depthrestore same", "depth restore: the target still holds these values, nothing drawn");
+      return true;
+    }
     // Contents that went to a resolve destination (HandOver) come back before the draw, unless it overwrites them all: a
     // screen pass, or the scene's first draw into its three colour targets. Those get no clear, and what they hold from the
     // frame before is never needed: with the console's EDRAM size this memory belongs to other surfaces in between.
@@ -1164,6 +1171,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
       LogOnce("depthrestore stencil", "depth restore: stencil bit 0 set on every restored pixel (the saved stencil is not kept)");
     }
     dkCmdBufBindDepthStencilState(cmd, &ds);
+    if (ds.depthWriteEnable) depth->saved = nullptr;
 
     if (!skip_pairs_.empty() && skip_pairs_.count(PairKey({vs->ucode_data_hash(), ps->ucode_data_hash()}))) { skipped_++; return true; }
     // The pixel shader's bool constants (the words it reads, masked by its bitmap) and the alpha test, once per
@@ -2527,6 +2535,18 @@ class Deko3dCommandProcessor : public CommandProcessor {
 
   // Does this draw leave nothing of its target's old contents? One opaque rectangle over all of it, without a test or a
   // discard. The vertex shaders are the game's screen passes: corners 0..1 become the whole viewport.
+  // The guest's depth restore (PS 894498C723463852) of values the depth target still has: resolved from it and no depth
+  // write since. With the scene in one tile that is every restore of a level frame (0.4 ms on the console). The stencil
+  // then keeps the scene's own bit 0.
+  bool DepthIsSaved(const RegisterFile& regs, const DkShaderObj& ps, const HostImage& t, const draw_util::Scissor& sc) {
+    const HostImage* from = t.saved;
+    if (!from || from->content_serial != t.saved_serial || ps.texture_bindings().empty()) return false;
+    const auto window = regs.Get<reg::PA_SC_WINDOW_OFFSET>();
+    const uint32_t texel = XE_GPU_REG_SHADER_CONSTANT_000_X + 241 * 4;  // z, w: the first texel (the second tile's restore has one)
+    return (regs.GetTextureFetch(ps.texture_bindings()[0].fetch_constant).base_address << 12) == from->guest_base &&
+           !window.window_x_offset && !window.window_y_offset && regs.Get<float>(texel + 2) == 0.0f && regs.Get<float>(texel + 3) == 0.0f &&
+           sc.offset[0] + sc.extent[0] <= from->width && sc.offset[1] + sc.extent[1] <= from->height;
+  }
   bool OverwritesTarget(const RegisterFile& regs, const DkShaderObj& vs, const DkShaderObj& ps, uint32_t color_mask,
                         reg::RB_DEPTHCONTROL dc, const HostImage& t) {
     switch (vs.ucode_data_hash()) {
@@ -2535,7 +2555,9 @@ class Deko3dCommandProcessor : public CommandProcessor {
       default: return false;
     }
     const auto cc = regs.Get<reg::RB_COLORCONTROL>();
-    if (regs.Get<reg::VGT_INDX_OFFSET>().indx_offset || color_mask != 0xF || dc.z_enable || dc.stencil_enable || ps.kills_pixels() || cc.alpha_test_enable || cc.alpha_to_mask_enable ||
+    // The edge pass marks the pixels it draws in the stencil, and the pass after it (VS F040DD1302128778) fills the others.
+    const bool edges = vs.ucode_data_hash() == 0xAD70A8B80F686C38ull;
+    if (regs.Get<reg::VGT_INDX_OFFSET>().indx_offset || color_mask != 0xF || dc.z_enable || (!edges && (dc.stencil_enable || ps.kills_pixels())) || cc.alpha_test_enable || cc.alpha_to_mask_enable ||
         !ReplacesColor(regs, 0))
       return false;
     draw_util::Scissor sc;
@@ -3445,7 +3467,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
       if (color_img) dkCmdBufClearColor(cmd, 0, DkColorMask_RGBA, color);
       // The stencil as the guest clear draw writes it (replace with its reference); a clear with the stencil off keeps
       // the stencil (the mask a later draw tests).
-      if (depth_img) dkCmdBufClearDepthStencil(cmd, true, z, stencil_mask, stencil_ref);
+      if (depth_img) dkCmdBufClearDepthStencil(cmd, true, z, stencil_mask, stencil_ref), depth_img->saved = nullptr;
       Checkpoint(f, "clear EDRAM color=%u depth=%u rect %u,%u %ux%u", EdramBase(color_info), EdramBase(depth_info), sc.x, sc.y, sc.width, sc.height);
       {
         char key[96];
@@ -3536,6 +3558,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     Checkpoint(f, "depth resolve EDRAM %u %ux%u rect %u,%u %ux%u -> %08X %ux%u at %u,%u", edram_base, src->width,
                src->height, x, y, w, h, info.copy_dest_base, dst->width, dst->height, dx, dy);
     dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    if (!x && !y && !dx && !dy && w == dst->width && h == dst->height) src->saved = dst, src->saved_serial = serial_;  // DepthIsSaved
     if (!dx && !dy && w == dest_pitch && !(w & 31)) {
       dst->resolve_pitch = dest_pitch;
       dst->resolve_height = h;
