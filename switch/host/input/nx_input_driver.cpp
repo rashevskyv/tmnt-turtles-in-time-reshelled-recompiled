@@ -11,7 +11,6 @@
 #include <rex/nx_menu.h>
 
 extern "C" [[noreturn]] void rex_nx_quick_exit(const char* why, bool to_menu);  // switch/host/switch_nx.cpp
-extern bool rex_nx_exit_to_hub;                                                 // switch/host/switch_nx.cpp
 extern "C" volatile unsigned rex_nx_frame_draws, rex_nx_swaps;                  // switch/host/switch_nx.cpp: draws of the last swap
 extern "C" void __gcov_dump(void) __attribute__((weak));  // libgcov, in a TMNT_PGO=gen build only
 
@@ -106,7 +105,6 @@ uint16_t BenchPad(int16_t* lx, int16_t* ly) {
       __gcov_dump();
       std::printf("[nx] bench: the profile is written, %llu ms\n", (unsigned long long)(NowMs() - now));
     }
-    rex_nx_exit_to_hub = std::strstr(g_bench.next, "/kefir-hub.nro") != nullptr;
     rex_nx_quick_exit("the bench is over", true);
   }
   if (!level) {  // one button for 0.3 s, then a step to the right, every 2.5 s; in menus the 360's B confirms (menu_buttons_nx.cpp)
