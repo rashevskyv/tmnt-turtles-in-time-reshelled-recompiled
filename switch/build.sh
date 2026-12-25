@@ -150,6 +150,9 @@ for h in "$SRC"/generated/*/*_pch.h; do
     cat "$(dirname "$h")"/*_recomp.*.cpp | grep -q 'REX_LOOP_BARRIER();' ||
         { echo "no loop barriers next to $h"; rm -f "$BUILD/tmnt.nro"; exit 1; }
 done
+# ld --section-ordering-file puts its functions in front of everything: the NRO must still begin with _start.
+[ -n "${1:-}" ] || "$DEVKITPRO/devkitA64/bin/aarch64-none-elf-nm" "$BUILD/tmnt.elf" | awk '$1 ~ /^0+$/ && $3 == "_start" {f=1} END {exit !f}' ||
+    { echo "_start is not the first code of tmnt.elf"; rm -f "$BUILD/tmnt.nro"; exit 1; }
 ls -la "$BUILD"/tmnt.nro "$BUILD"/tmnt.elf 2>/dev/null || true
 sha1sum "$BUILD"/tmnt.nro 2>/dev/null || true
 # What hbmenu will show; the NACP version must be this build's.
