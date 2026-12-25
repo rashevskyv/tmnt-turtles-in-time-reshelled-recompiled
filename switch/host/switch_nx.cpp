@@ -241,10 +241,18 @@ unsigned plain_heap() {
     MemoryInfo mi;
     u32 pi;
     const u64 start = reinterpret_cast<u64>(envGetHeapOverrideAddr()), end = start + envGetHeapOverrideSize();
-    for (u64 at = start; at < end && R_SUCCEEDED(svcQueryMemory(&mi, &pi, at)); at = mi.addr + mi.size)
-        if ((mi.type & MemState_Type) == MemType_Heap && mi.attr == MemAttr_IsUncached &&
-            R_SUCCEEDED(svcSetMemoryAttribute(reinterpret_cast<void*>(mi.addr), mi.size, MemAttr_IsUncached, 0)))
-            changed++;
+    bool device = true;  // nvservices lets go of the pages a moment after nvExit: up to 0.5 s for that
+    for (int i = 0; device && i < 50; i++) {
+        if (i) svcSleepThread(10'000'000);
+        device = false;
+        for (u64 at = start; at < end && R_SUCCEEDED(svcQueryMemory(&mi, &pi, at)); at = mi.addr + mi.size) {
+            if ((mi.type & MemState_Type) != MemType_Heap) continue;
+            device |= (mi.attr & MemAttr_IsDeviceMapped) != 0;
+            if ((mi.attr & MemAttr_IsUncached) &&
+                R_SUCCEEDED(svcSetMemoryAttribute(reinterpret_cast<void*>(mi.addr), mi.size, MemAttr_IsUncached, 0)))
+                changed++;
+        }
+    }
     return changed;
 }
 
