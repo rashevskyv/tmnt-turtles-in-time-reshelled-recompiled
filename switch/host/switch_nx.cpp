@@ -1202,6 +1202,7 @@ extern "C" [[noreturn]] void rex_nx_quick_exit(const char* why, bool to_menu) {
     }
     std::fflush(stdout);
     fsync(fileno(stdout));
+    close(fileno(stdout));  // log_exit_done opens the file again: fs may refuse a second writer
     const AppletType type = appletGetAppletType();
     if (to_loader)
         envSetExitFuncPtr(return_to_loader);
