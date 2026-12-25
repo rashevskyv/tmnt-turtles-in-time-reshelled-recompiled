@@ -59,6 +59,7 @@ struct Bench {
   bool on = false;
   uint32_t level_s = 0;
   char next[128] = "";
+  const char* why = "the bench is over";  // rex_nx_quick_exit asks for less room with these words
   uint64_t start_ms = 0, level_ms = 0, seen_ms = 0;
 };
 Bench g_bench;
@@ -75,7 +76,10 @@ void LoadBench() {
   if (more)
     if (FILE* again = std::fopen("sdmc:/switch/tmnt/bench", "w")) {
       std::fprintf(again, "%u %s %u\n", g_bench.level_s, g_bench.next, more - 1);
-      if (std::fclose(again) == 0) std::strcpy(g_bench.next, "sdmc:/switch/tmnt/tmnt.nro");
+      if (std::fclose(again) == 0) {
+        std::strcpy(g_bench.next, "sdmc:/switch/tmnt/tmnt.nro");
+        g_bench.why = "the bench starts its next run";
+      }
     }
   g_bench.start_ms = NowMs();
   std::printf("[nx] bench: %s, %u s in the level, then %s\n", g_bench.on ? "on" : "no number in the file", g_bench.level_s,
@@ -105,7 +109,7 @@ uint16_t BenchPad(int16_t* lx, int16_t* ly) {
       __gcov_dump();
       std::printf("[nx] bench: the profile is written, %llu ms\n", (unsigned long long)(NowMs() - now));
     }
-    rex_nx_quick_exit("the bench is over", true);
+    rex_nx_quick_exit(g_bench.why, true);
   }
   if (!level) {  // one button for 0.3 s, then a step to the right, every 2.5 s; in menus the 360's B confirms (menu_buttons_nx.cpp)
     const uint64_t t = now % 2500;

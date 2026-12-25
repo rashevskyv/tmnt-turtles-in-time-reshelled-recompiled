@@ -1182,8 +1182,8 @@ extern "C" [[noreturn]] void rex_nx_quick_exit(const char* why, bool to_menu) {
         for (;;) svcSleepThread(INT64_MAX);  // another thread is on its way out
     exit_start = armGetSystemTick();
     std::printf("[nx] exit: %s: the other threads are paused, then libnx's exit\n", why);
-    userAppExit();
     if (R_SUCCEEDED(threadCreate(&exit_watch, exit_watch_loop, nullptr, nullptr, 0x4000, 0x20, 2))) threadStart(&exit_watch);
+    userAppExit();  // waits for the log thread, so for the card: the watch runs already
     const Handle self = threadGetCurHandle();
     unsigned paused = 0, ended = 0, failed = 0, stacks = 0;
     bool was_paused[64] = {};
@@ -1226,6 +1226,7 @@ extern "C" [[noreturn]] void rex_nx_quick_exit(const char* why, bool to_menu) {
         std::printf("[nx] exit: %u thread stacks released, %u guest memory blocks still held%s\n", stacks, held,
                     held ? ": to the HOME menu instead" : "");
         to_loader = held == 0 && rex_nx_code_blocks_undo();
+        if (!held && !to_loader) std::printf("[nx] exit: the old code is not back: to the HOME menu instead\n");
     }
     std::fflush(stdout);
     fsync(fileno(stdout));
