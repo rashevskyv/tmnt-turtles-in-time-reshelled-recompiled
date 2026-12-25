@@ -58,7 +58,9 @@
 #include "untile_fast.h"
 
 extern "C" volatile unsigned rex_nx_swaps;     // switch_nx.cpp: the busy/frame line divides by it
+extern "C" volatile unsigned rex_nx_frame_draws;  // switch_nx.cpp: the bench's pad looks at it
 extern "C" volatile double rex_nx_main_busy_ms;  // switch_nx.cpp: the main thread's busy ms per frame
+extern "C" void rex_nx_probe_clock(int which, unsigned hz);  // switch_nx.cpp: 1 GPU, 2 memory; 0 = the game's rate again
 extern "C" volatile unsigned rex_nx_kick_max;  // switch_nx.cpp: most gpfifo entries in one GPU submit
 extern "C" void rex_nx_waited_add(unsigned long long ticks);  // switch_nx.cpp: the busy/frame line
 #include "../../switch/host/include/rex/nx_menu.h"  // switch/host/nx_menu.cpp: the settings and the overlay the present pass draws
@@ -69,6 +71,7 @@ extern "C" volatile int rex_nx_vblank_divider;  // SDK graphics_system.cpp (sdk-
 #ifdef TMNT_DK_GL
 volatile int rex_nx_vblank_divider = 1;
 volatile unsigned rex_nx_swaps = 0;  // no switch_nx.cpp on the Linux test host
+volatile unsigned rex_nx_frame_draws = 0;
 volatile double rex_nx_main_busy_ms = 0;
 volatile unsigned rex_nx_kick_max = 0;
 extern "C" void rex_nx_waited_add(unsigned long long) {}
@@ -318,6 +321,7 @@ struct Frame {
   uint32_t ts_off = UINT32_MAX;
   MemBlock checkpoint_data;  // optional GPU report storage, separate from the frame ring
   uint32_t checkpoint_swap = 0;
+  uint32_t probe_slot = UINT32_MAX;  // the probe's window this frame counts for (ProbeFrame)
   std::vector<std::string> checkpoints;
   bool checkpoints_full = false;
   bool rec_pending = false;  // RECORD 5 SEC: this frame's shown image waits in rec_ for the fence
@@ -610,6 +614,11 @@ class Deko3dCommandProcessor : public CommandProcessor {
     if (access((debug_dir + "dk_full_barriers").c_str(), F_OK) == 0) to_texture_ = DkBarrier_Full;
     take_over_ = hand_over_ && access((debug_dir + "dk_no_takeover").c_str(), F_OK) != 0;
     Log("a target becomes a texture: %s barrier (file dk_full_barriers)", to_texture_ == DkBarrier_Full ? "full" : "fragment");
+    probe_ = access((debug_dir + "dk_probe").c_str(), F_OK) == 0;
+#ifdef TMNT_DK_GL
+    if (std::getenv("TMNT_DK_PROBE")) probe_ = true;
+#endif
+    if (probe_) Log("dk_probe: one thing of the renderer changes every %u level frames, the picture may be wrong", kProbeFrames);
     res540_ = rex_nx_setting_res540() != 0;
     Log("screen-sized targets: %s", res540_ ? "960x540 (menu RESOLUTION 540P)" : "1280x720");
     no_stencil_ = access((debug_dir + "dk_no_stencil").c_str(), F_OK) == 0;
@@ -1081,7 +1090,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
     DkScissor scissor{sc.offset[0], sc.offset[1], sc.extent[0], sc.extent[1]};
     if (scissor.x + scissor.width > target_w) scissor.width = scissor.x < target_w ? target_w - scissor.x : 0;
     if (scissor.y + scissor.height > target_h) scissor.height = scissor.y < target_h ? target_h - scissor.y : 0;
-    const DkScissor px_scissor = target.PxScissor(scissor);
+    DkScissor px_scissor = target.PxScissor(scissor);
+    if (probe_state_ && ProbeDraw(cmd, ps->ucode_data_hash(), color)) px_scissor.width = px_scissor.height = 1;
     dkCmdBufSetScissors(cmd, 0, &px_scissor, 1);
 
     // Fixed-function state.
@@ -1590,6 +1600,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     // queues a GPU wait for the image's release (a vblank) before every later submit: in the old order the whole scene
     // waited behind it, so a 27 ms scene took 33 ms (console 0.110: 30 shown, the GPU 80 % busy). Now only the present
     // pass (list two; same command buffer and fence, so the frame's data stays alive) waits.
+    ProbeTiles(cmd, false);
     dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
     if (f.ts_off != UINT32_MAX) dkCmdBufReportCounter(cmd, DkCounter_Timestamp, f.data.gpu + f.ts_off + 16);
     if (dkQueueIsInErrorState(queue_)) DumpFencedFrames("queue in error state before the scene submit");
@@ -1750,6 +1761,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     }
     swaps_++;
     rex_nx_swaps = swaps_;
+    rex_nx_frame_draws = last_drawn_draws_;  // CountSpeed
     if (swaps_ % 60 == 0) ReadFpsMode();
     // The fps counter: swaps per second over a one-second window, drawn by the next present passes.
     const auto now = std::chrono::steady_clock::now();
@@ -2194,7 +2206,12 @@ class Deko3dCommandProcessor : public CommandProcessor {
       if (gpu_frames_ < 3) Log("gpu timestamps: top %llu/%llu bottom %llu/%llu", (unsigned long long)r[0], (unsigned long long)r[1],
                                (unsigned long long)r[6], (unsigned long long)r[7]);
       // The scene plus the present pass: the acquire wait between them is the vblank, not GPU work.
-      if (t1 > t0) { t_gpu_ms_ += double(dkTimestampToNs(t1 - t0 + (r[7] > r[5] ? r[7] - r[5] : 0))) / 1e6; gpu_frames_++; }
+      if (t1 > t0) {
+        const double gpu_ms = double(dkTimestampToNs(t1 - t0 + (r[7] > r[5] ? r[7] - r[5] : 0))) / 1e6;
+        t_gpu_ms_ += gpu_ms;
+        gpu_frames_++;
+        if (f.probe_slot != UINT32_MAX) ProbeCount(f.probe_slot, gpu_ms);
+      }
       f.ts_off = UINT32_MAX;
     }
     RestampRecentPages();
@@ -2227,11 +2244,104 @@ class Deko3dCommandProcessor : public CommandProcessor {
     }
     if (gpu_checkpoints_ || trail_) std::memset(f.checkpoint_data.cpu, 0, kMaxCheckpoints * 16);
     BindDescriptorSets(f);
+    if (probe_) ProbeFrame(f);
     std::fill(std::begin(bound_colors_), std::end(bound_colors_), nullptr);
     bound_depth_ = nullptr;
     f.vs_uni = f.ps_uni = f.sys_uni = f.tsize_uni = UINT32_MAX;
     f.vs_uni_shader = f.ps_uni_shader = nullptr;
   }
+
+  // The probe (file sdmc:/switch/tmnt/dk_probe): what does one thing cost, measured in the game? Windows of kProbeFrames
+  // level frames: as usual, state 1, as usual, state 2, ... A state's window is compared with the two usual ones next to it,
+  // so a scene that changes slowly cancels out. The frames at both ends of a window do not count: up to three frames are on
+  // their way when the state changes. Every other wrong picture in such a run is the probe's.
+  enum Probe : uint32_t { kPUsual, kPGpuClock, kPMemClock, kPTiledAll, kPTiledLight, kPNoBarrier, kPNoAmbient, kPNoShadow, kPNoLights, kPNoScene, kPCount };
+  static constexpr const char* kProbeNames[kPCount] = {"as usual", "GPU 614 MHz instead of 768", "memory 1331 MHz instead of 1600", "tiled cache 64x64, whole frame",
+                                                       "tiled cache 64x64, light passes", "no barrier before a target is read", "without PS B1581472 (ambient)",
+                                                       "without PS 50E37CF2 at 1280x720 (shadow filter)", "without PS 6E31337F, 679C6505, A2A58CC8 (lights)",
+                                                       "without PS 855F7FF8 (scene)"};
+  static constexpr uint32_t kProbeFrames = 14;
+  void ProbeFrame(Frame& f) {
+    f.probe_slot = UINT32_MAX;
+    uint32_t state = kPUsual;
+    if (last_drawn_draws_ >= 300 && !trail_) {
+      const uint32_t slot = probe_tick_ / kProbeFrames, pos = probe_tick_ % kProbeFrames;
+      probe_tick_++;
+      if (slot & 1) state = 1 + (slot / 2) % (kPCount - 1);
+      if (pos >= 4 && pos < kProbeFrames - 2) f.probe_slot = slot;
+    }
+    if (state != probe_state_) {
+#ifndef TMNT_DK_GL
+      if (state == kPGpuClock || probe_state_ == kPGpuClock) rex_nx_probe_clock(1, state == kPGpuClock ? 614400000 : 0);
+      if (state == kPMemClock || probe_state_ == kPMemClock) rex_nx_probe_clock(2, state == kPMemClock ? 1331200000 : 0);
+#endif
+      to_texture_probe_ = state == kPNoBarrier;
+      probe_state_ = state;
+    }
+    if (state == kPTiledAll) ProbeTiles(f.cmdbuf, true);
+  }
+  void ProbeTiles(DkCmdBuf cmd, bool on) {
+    if (on == probe_tiled_) return;
+    probe_tiled_ = on;
+#ifndef TMNT_DK_GL
+    if (on) dkCmdBufSetTileSize(cmd, 64, 64);
+    else dkCmdBufTiledCacheOp(cmd, DkTiledCacheOp_Flush);
+    dkCmdBufTiledCacheOp(cmd, on ? DkTiledCacheOp_Enable : DkTiledCacheOp_Disable);
+#endif
+  }
+  // Before a draw of the pixel shader: true = this state leaves its pixels out (the draw itself stays, so everything around
+  // it does the same work).
+  bool ProbeDraw(DkCmdBuf cmd, uint64_t ps, const HostImage* color) {
+    const bool lights = ps == 0x6E31337F0388ED0Bull || ps == 0x679C6505A95966EFull || ps == 0xA2A58CC8B2938BB8ull;
+    switch (probe_state_) {
+      case kPTiledLight:
+        if (ps == 0x6E31337F0388ED0Bull) ProbeTiles(cmd, true);
+        else if (ps == 0x33B16127B4C6FDD8ull) ProbeTiles(cmd, false);
+        return false;
+      case kPNoAmbient: return ps == 0xB1581472F8E5082Bull;
+      case kPNoShadow: return ps == 0x50E37CF263DBED92ull && color && color->width >= 1280;
+      case kPNoLights: return lights;
+      case kPNoScene: return ps == 0x855F7FF8B200E28Bull;
+      default: return false;
+    }
+  }
+  void ProbeCount(uint32_t slot, double ms) {
+    if (slot != probe_slot_) {
+      // A window is over. After a usual one: the state in front of it against the mean of its two neighbours.
+      if (probe_slot_ != UINT32_MAX && probe_n_) {
+        const double mean = probe_sum_ / probe_n_;
+        if (!(probe_slot_ & 1)) {
+          if (probe_slot_ >= 2 && probe_last_[1] > 0 && probe_last_[0] > 0) {
+            ProbeSum& r = probe_sums_[1 + (probe_slot_ / 2 - 1) % (kPCount - 1)];
+            const double d = probe_last_[1] - (probe_last_[0] + mean) / 2;
+            r.n++, r.d += d, r.dd += d * d, r.usual += (probe_last_[0] + mean) / 2;
+          }
+          probe_last_[0] = mean, probe_last_[1] = 0;
+        } else {
+          probe_last_[1] = mean;
+        }
+      }
+      const uint32_t round = slot / (2 * (kPCount - 1));
+      if (round != probe_round_ && round % 3 == 0) {
+        Log("probe after %u rounds: GPU ms a frame against the windows next to it", round);
+        for (uint32_t i = 1; i < kPCount; i++) {
+          const ProbeSum& r = probe_sums_[i];
+          if (r.n < 2) continue;
+          const double m = r.d / r.n, sd = std::sqrt(std::max(0.0, r.dd / r.n - m * m) * r.n / (r.n - 1));
+          Log("probe %+7.2f ms +- %.2f (usual %.2f, %u windows)  %s", m, sd / std::sqrt(double(r.n)), r.usual / r.n, r.n, kProbeNames[i]);
+        }
+      }
+      probe_round_ = round;
+      probe_slot_ = slot, probe_sum_ = 0, probe_n_ = 0;
+    }
+    probe_sum_ += ms;
+    probe_n_++;
+  }
+  struct ProbeSum { uint32_t n = 0; double d = 0, dd = 0, usual = 0; };
+  ProbeSum probe_sums_[kPCount];
+  bool probe_ = false, probe_tiled_ = false, to_texture_probe_ = false;
+  uint32_t probe_tick_ = 0, probe_state_ = 0, probe_slot_ = UINT32_MAX, probe_n_ = 0, probe_round_ = 0;
+  double probe_sum_ = 0, probe_last_[2] = {};
 
   void BindDescriptorSets(Frame& f) {
     dkCmdBufBindImageDescriptorSet(f.cmdbuf, descriptors_.gpu + f.desc_offset, kMaxImageDescriptors);
@@ -2527,7 +2637,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     image->guest_base = 0;  // the frame's cached texture binds (Frame::TexBind) of this image are stale now
     image->from_resolve = image->rb_swapped = image->depth_resolve = image->reversed_channels = image->gone = false;
     image->content_serial = 0;
-    dkCmdBufBarrier(f.cmdbuf, to_texture_, DkInvalidateFlags_Image);
+    dkCmdBufBarrier(f.cmdbuf, to_texture_probe_ ? DkBarrier_None : to_texture_, DkInvalidateFlags_Image);
   }
 
   // The PC test host: an image whose contents nobody may use any more shows magenta (TMNT_DK_MAGENTA=1).
@@ -3605,7 +3715,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     if (dy + h > dst->height) h = dy < dst->height ? dst->height - dy : 0;
     const uint32_t slot = w && h ? DescriptorFor(f, src, 0) : UINT32_MAX;
     if (slot == UINT32_MAX) return;
-    dkCmdBufBarrier(cmd, to_texture_, DkInvalidateFlags_Image);
+    dkCmdBufBarrier(cmd, to_texture_probe_ ? DkBarrier_None : to_texture_, DkInvalidateFlags_Image);
     BindTargets(cmd, dst, nullptr);
     // The triangle's uv spans the viewport: the whole source image, placed so that source x,y lands on dx,dy.
     const float px = src->scaled ? 0.75f : 1.0f;
@@ -3638,7 +3748,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
     Checkpoint(f, "depth resolve EDRAM %u %ux%u rect %u,%u %ux%u -> %08X %ux%u at %u,%u", edram_base, src->width,
                src->height, x, y, w, h, info.copy_dest_base, dst->width, dst->height, dx, dy);
-    dkCmdBufBarrier(cmd, to_texture_, DkInvalidateFlags_Image);
+    dkCmdBufBarrier(cmd, to_texture_probe_ ? DkBarrier_None : to_texture_, DkInvalidateFlags_Image);
     if (!x && !y && !dx && !dy && w == dst->width && h == dst->height) src->saved = dst, src->saved_serial = serial_;  // DepthIsSaved
     if (!dx && !dy && w == dest_pitch && !(w & 31)) {
       dst->resolve_pitch = dest_pitch;

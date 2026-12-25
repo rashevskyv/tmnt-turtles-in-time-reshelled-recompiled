@@ -162,6 +162,22 @@ void keep_clocks() {
     }
 }
 
+// The renderer's probe (dk_probe): a LOWER rate for a moment, 0 = the game's own again. `set` = 0 keeps keep_clocks away.
+void probe_clock(int which, u32 hz) {
+    static u32 kept[std::size(clocks)] = {};
+    Clock& clock = clocks[which];
+    if (!clock.open || (hz && (clock.set == 0 || hz >= clock.set)) || (!hz && !kept[which])) {
+        return;
+    }
+    if (hz) kept[which] = clock.set, clock.set = 0;
+    const Result rc = clkrstSetClockRate(&clock.session, hz ? hz : kept[which]);
+    if (!hz) clock.set = kept[which], kept[which] = 0;
+    static int logged = 0;
+    u32 now = 0;
+    clkrstGetClockRate(&clock.session, &now);
+    if (logged++ < 8) std::printf("[clock] probe: %s now %u MHz, result %X\n", clock.name, now / 1000000, rc);
+}
+
 void restore_clocks() {
     if (!clkrst_up) {
         return;
@@ -226,6 +242,8 @@ extern "C" volatile u64 rex_nx_waited_ticks[64];
 volatile u64 rex_nx_waited_ticks[64];
 extern "C" volatile unsigned rex_nx_swaps;  // deko3d_backend.cpp: frames presented
 volatile unsigned rex_nx_swaps = 0;
+extern "C" volatile unsigned rex_nx_frame_draws;  // deko3d_backend.cpp: draws of the last guest frame
+volatile unsigned rex_nx_frame_draws = 0;
 extern "C" void rex_nx_print_guest_phases(unsigned frames);  // guest_times_nx.cpp
 extern "C" volatile double rex_nx_main_busy_ms;  // the main thread's busy ms per frame of the last period (the HUD)
 volatile double rex_nx_main_busy_ms = 0;
@@ -321,6 +339,8 @@ void register_thread(Thread* thread, const char* name) {
     nx_threads_full = true;
     mutexUnlock(&nx_threads_lock);
 }
+
+extern "C" void rex_nx_probe_clock(int which, unsigned hz) { probe_clock(which, hz); }
 
 // The calling thread's slot in nx_threads, cached per thread (-1 = not a registered thread).
 extern "C" void rex_nx_waited_add(u64 ticks) {

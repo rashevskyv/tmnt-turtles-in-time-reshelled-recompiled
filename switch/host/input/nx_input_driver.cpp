@@ -9,6 +9,9 @@
 #include <rex/logging.h>
 #include <rex/nx_menu.h>
 
+extern "C" [[noreturn]] void rex_nx_quick_exit(const char* why, bool to_menu);  // switch/host/switch_nx.cpp
+extern "C" volatile unsigned rex_nx_frame_draws, rex_nx_swaps;                  // switch/host/switch_nx.cpp: draws of the last swap
+
 namespace rex::input::nx {
 
 namespace {
@@ -45,6 +48,66 @@ constexpr uint16_t SwapAB(uint16_t b) {
 }
 static_assert(SwapAB(X_INPUT_GAMEPAD_A) == X_INPUT_GAMEPAD_B && SwapAB(X_INPUT_GAMEPAD_B) == X_INPUT_GAMEPAD_A &&
               SwapAB(X_INPUT_GAMEPAD_X | X_INPUT_GAMEPAD_START) == (X_INPUT_GAMEPAD_X | X_INPUT_GAMEPAD_START));
+
+// The file sdmc:/switch/tmnt/bench, "<seconds in the level> [sdmc:/path of the NRO to start after it]": the pad plays by
+// itself to the first level, fights there for that long and leaves the game, so a build is measured without a person. It
+// follows the picture (draws a frame), as the PC's lvl2.sh does: the title has 45-60, the menus fewer, a level 300 or more.
+struct Bench {
+  bool on = false;
+  uint32_t level_s = 0;
+  char next[128] = "";
+  uint64_t start_ms = 0, level_ms = 0, seen_ms = 0;
+};
+Bench g_bench;
+
+uint64_t NowMs() { return armTicksToNs(armGetSystemTick()) / 1000000ull; }
+
+void LoadBench() {
+  FILE* fp = std::fopen("sdmc:/switch/tmnt/bench", "r");
+  if (!fp) return;
+  if (std::fscanf(fp, "%u %127s", &g_bench.level_s, g_bench.next) >= 1) g_bench.on = true;
+  std::fclose(fp);
+  unlink("sdmc:/switch/tmnt/bench");  // one run: the next start by a person plays as always
+  g_bench.start_ms = NowMs();
+  std::printf("[nx] bench: %s, %u s in the level, then %s\n", g_bench.on ? "on" : "no number in the file", g_bench.level_s,
+              g_bench.next[0] ? g_bench.next : "the loader");
+  std::fflush(stdout);
+}
+
+// The 360's buttons for this moment.
+uint16_t BenchPad(int16_t* lx, int16_t* ly) {
+  const uint64_t now = NowMs();
+  const unsigned draws = rex_nx_frame_draws;
+  if (draws < 300) g_bench.seen_ms = 0;
+  else if (!g_bench.seen_ms) g_bench.seen_ms = now;
+  const bool level = g_bench.seen_ms && now - g_bench.seen_ms > 3000;
+  if (level && !g_bench.level_ms) {
+    g_bench.level_ms = now;
+    std::printf("[nx] bench: level after %llu s, swap #%u\n", (unsigned long long)((now - g_bench.start_ms) / 1000), rex_nx_swaps);
+    std::fflush(stdout);
+  }
+  const uint64_t limit = g_bench.level_ms ? g_bench.level_ms + g_bench.level_s * 1000ull : g_bench.start_ms + 240000;
+  if (now > limit) {
+    g_bench.on = false;
+    std::printf("[nx] bench: %s, swap #%u\n", g_bench.level_ms ? "done" : "NO LEVEL in 240 s", rex_nx_swaps);
+    if (g_bench.next[0]) std::printf("[nx] bench: next %s: 0x%X\n", g_bench.next, envSetNextLoad(g_bench.next, g_bench.next));
+    rex_nx_quick_exit("the bench is over", true);
+  }
+  if (!level) {  // one button for 0.3 s, then a step to the right, every 2.5 s; in menus the 360's B confirms (menu_buttons_nx.cpp)
+    const uint64_t t = now % 2500;
+    if (t >= 1000 && t < 1800) *lx = 32767;
+    return t >= 300 ? 0 : draws >= 45 && draws <= 60 ? X_INPUT_GAMEPAD_START : X_INPUT_GAMEPAD_B;
+  }
+  // 1.5 s to the right (and up or down, in turn), then blows, a jump and a blow.
+  const uint64_t t = (now - g_bench.level_ms) % 4000, round = (now - g_bench.level_ms) / 4000;
+  if (t < 1500) {
+    *lx = 32767;
+    if (t < 400) *ly = round % 2 ? 20000 : -20000;
+    return 0;
+  }
+  if (t >= 2900 && t < 3100) return X_INPUT_GAMEPAD_A;
+  return (t / 150) % 2 ? X_INPUT_GAMEPAD_X : 0;
+}
 
 int16_t ClampStick(int32_t v) {
   if (v > 32767) v = 32767;
@@ -111,6 +174,7 @@ X_RESULT NXInputDriver::GetDeviceCapabilities(DeviceId id, uint32_t flags, X_INP
 // focus, this does not. A "#" starts a comment.
 void NXInputDriver::LoadSchedule() {
   schedule_loaded_ = true;
+  LoadBench();
   t0_tick_ = armGetSystemTick();
   FILE* fp = std::fopen("sdmc:/switch/tmnt/pad.txt", "r");
   if (!fp) return;
@@ -208,6 +272,11 @@ X_RESULT NXInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
       }
     }
     if (scheduled || scheduled_lt || scheduled_rt || slx || sly || srx || sry) held ^= 0x8000000000000000ull;  // a change: a new packet
+  }
+  if (g_bench.on) {
+    const uint16_t pad = BenchPad(&slx, &sly);
+    scheduled |= pad;
+    held ^= uint64_t(pad) << 40 ^ uint64_t(slx != 0) << 60 ^ uint64_t(sly > 0) << 61 ^ uint64_t(sly < 0) << 62;  // every change: a new packet
   }
   const HidAnalogStickState left = padGetStickPos(&pad_, 0);
   const HidAnalogStickState right = padGetStickPos(&pad_, 1);
