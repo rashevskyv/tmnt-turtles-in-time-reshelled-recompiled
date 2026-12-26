@@ -453,7 +453,7 @@ void print_busy_profile(u64 period_ticks, unsigned frames) {
     }
     mutexUnlock(&nx_threads_lock);
     n += std::snprintf(line + n, sizeof(line) - n, " sum %.1f ms", total_ms);
-    std::printf("%s\n", line);
+    if (rex_nx_waitprof) std::printf("%s\n", line);  // the HUD needs rex_nx_main_busy_ms in every run
 }
 
 // One line per 2 s: percent of one core per thread over the period (threads under 1% left out).
@@ -753,6 +753,67 @@ void print_pc_profile() {
     }
 }
 
+// What the threads, the waits and the uploads did in the last 2 s: measurement runs only (file prof).
+void print_diagnostics(u64 period, unsigned frames) {
+    print_cpu_profile(period);
+    rex_nx_print_guest_phases(frames);
+    print_pc_profile();
+    {
+        static unsigned reports = 0;
+        if (++reports % 15 == 0 && sampler_running) print_pc_cumulative();  // every 30 s
+    }
+    rex_nx_wait_report();
+    {
+        static unsigned long long last_c = 0, last_s = 0, last_y = 0;
+        const unsigned long long c = rex_nx_rm_contended, s = rex_nx_rm_sleeps, y = rex_nx_rm_yields;
+        std::printf("[nx] wait spin: %llu hits, %llu misses (total)\n", rex_nx_wait_spin_hits, rex_nx_wait_spin_misses);
+        std::printf("[nx] rmutex: %llu contended locks, %llu yields, %llu 20 us sleeps in 2 s\n", c - last_c, y - last_y, s - last_s);
+        last_c = c;
+        last_s = s;
+        last_y = y;
+    }
+    {
+        // The GPU register window 0x7FC80000 folds onto physical 0xC80000: a guest store that
+        // codegen did not recognise as MMIO lands there instead of in the command processor.
+        // CP_RB_RPTR is register 0x1C4, CP_RB_WPTR 0x1C5.
+        const uint8_t* phys = rex_nx_physical_base();
+        if (phys != nullptr) {
+            const u32 rptr = __builtin_bswap32(*reinterpret_cast<const volatile u32*>(phys + 0xC80710));
+            const u32 wptr = __builtin_bswap32(*reinterpret_cast<const volatile u32*>(phys + 0xC80714));
+            std::printf("[nx] mmio probe: RAM behind CP_RB_RPTR 0x%08X, CP_RB_WPTR 0x%08X\n", rptr, wptr);
+        }
+    }
+    {
+        // The command processor's WAIT_REG_MEM polls since the last line (command_processor.cpp).
+        static u64 last_polls = 0, last_sleep = 0, last_yields = 0, last_slept = 0;
+        const u64 polls = rex_nx_wait_polls, sleep = rex_nx_wait_sleep_ms, yields = rex_nx_wait_yields;
+        const u64 slept = rex_nx_wait_slept_ticks;
+        if (polls != last_polls || yields != last_yields) {
+            std::printf("[nx] gpu waits: %llu sleeping polls (%llu ms asked, %llu ms really slept), %llu yield polls\n",
+                        (unsigned long long)(polls - last_polls), (unsigned long long)(sleep - last_sleep),
+                        (unsigned long long)(armTicksToNs(slept - last_slept) / 1000000ULL),
+                        (unsigned long long)(yields - last_yields));
+        }
+        last_polls = polls;
+        last_sleep = sleep;
+        last_yields = yields;
+        last_slept = slept;
+        static unsigned long long last_mw = 0, last_mt = 0;
+        const unsigned long long mw = rex_nx_multi_waits, mt = rex_nx_multi_timeouts;
+        if (mw != last_mw) std::printf("[nx] multi waits: %llu calls, %llu ended by the 20 ms cap\n", mw - last_mw, mt - last_mt);
+        last_mw = mw;
+        last_mt = mt;
+        static u64 last_fc = 0, last_fp = 0;
+        const u64 fc = rex_nx_flush_calls, fp = rex_nx_flush_pages;
+        if (fc != last_fc) {
+            std::printf("[nx] dirty pages: %llu flushes, %llu pages re-marked for upload\n",
+                        (unsigned long long)(fc - last_fc), (unsigned long long)(fp - last_fp));
+        }
+        last_fc = fc;
+        last_fp = fp;
+    }
+}
+
 // The log is buffered and flushed twice a second; fsync commits it to the card (after a hang and
 // a hard reboot, a log that was only flushed ended in garbage). Every 2 s a line gives the time
 // and the memory, so a hang shows when it happened.
@@ -769,69 +830,11 @@ void log_flush_loop(void*) {
             std::printf("[nx] %llu s, %llu MB used\n",
                         (unsigned long long)(armTicksToNs(now - start) / 1'000'000'000ULL),
                         (unsigned long long)(used >> 20));
-            print_cpu_profile(now - last_profile);
-            {
-                static unsigned last_swaps = 0;
-                const unsigned swaps = rex_nx_swaps;
-                print_busy_profile(now - last_profile, swaps - last_swaps);
-                rex_nx_print_guest_phases(swaps - last_swaps);
-                last_swaps = swaps;
-            }
-            print_pc_profile();
-            {
-                static unsigned reports = 0;
-                if (++reports % 15 == 0 && sampler_running) print_pc_cumulative();  // every 30 s
-            }
-            rex_nx_wait_report();
-            {
-                static unsigned long long last_c = 0, last_s = 0, last_y = 0;
-                const unsigned long long c = rex_nx_rm_contended, s = rex_nx_rm_sleeps, y = rex_nx_rm_yields;
-                std::printf("[nx] wait spin: %llu hits, %llu misses (total)\n", rex_nx_wait_spin_hits, rex_nx_wait_spin_misses);
-                std::printf("[nx] rmutex: %llu contended locks, %llu yields, %llu 20 us sleeps in 2 s\n", c - last_c, y - last_y, s - last_s);
-                last_c = c;
-                last_s = s;
-                last_y = y;
-            }
-            {
-                // The GPU register window 0x7FC80000 folds onto physical 0xC80000: a guest store that
-                // codegen did not recognise as MMIO lands there instead of in the command processor.
-                // CP_RB_RPTR is register 0x1C4, CP_RB_WPTR 0x1C5.
-                const uint8_t* phys = rex_nx_physical_base();
-                if (phys != nullptr) {
-                    const u32 rptr = __builtin_bswap32(*reinterpret_cast<const volatile u32*>(phys + 0xC80710));
-                    const u32 wptr = __builtin_bswap32(*reinterpret_cast<const volatile u32*>(phys + 0xC80714));
-                    std::printf("[nx] mmio probe: RAM behind CP_RB_RPTR 0x%08X, CP_RB_WPTR 0x%08X\n", rptr, wptr);
-                }
-            }
-            {
-                // The command processor's WAIT_REG_MEM polls since the last line (command_processor.cpp).
-                static u64 last_polls = 0, last_sleep = 0, last_yields = 0, last_slept = 0;
-                const u64 polls = rex_nx_wait_polls, sleep = rex_nx_wait_sleep_ms, yields = rex_nx_wait_yields;
-                const u64 slept = rex_nx_wait_slept_ticks;
-                if (polls != last_polls || yields != last_yields) {
-                    std::printf("[nx] gpu waits: %llu sleeping polls (%llu ms asked, %llu ms really slept), %llu yield polls\n",
-                                (unsigned long long)(polls - last_polls), (unsigned long long)(sleep - last_sleep),
-                                (unsigned long long)(armTicksToNs(slept - last_slept) / 1000000ULL),
-                                (unsigned long long)(yields - last_yields));
-                }
-                last_polls = polls;
-                last_sleep = sleep;
-                last_yields = yields;
-                last_slept = slept;
-                static unsigned long long last_mw = 0, last_mt = 0;
-                const unsigned long long mw = rex_nx_multi_waits, mt = rex_nx_multi_timeouts;
-                if (mw != last_mw) std::printf("[nx] multi waits: %llu calls, %llu ended by the 20 ms cap\n", mw - last_mw, mt - last_mt);
-                last_mw = mw;
-                last_mt = mt;
-                static u64 last_fc = 0, last_fp = 0;
-                const u64 fc = rex_nx_flush_calls, fp = rex_nx_flush_pages;
-                if (fc != last_fc) {
-                    std::printf("[nx] dirty pages: %llu flushes, %llu pages re-marked for upload\n",
-                                (unsigned long long)(fc - last_fc), (unsigned long long)(fp - last_fp));
-                }
-                last_fc = fc;
-                last_fp = fp;
-            }
+            static unsigned last_swaps = 0;
+            const unsigned swaps = rex_nx_swaps;
+            print_busy_profile(now - last_profile, swaps - last_swaps);
+            if (rex_nx_waitprof) print_diagnostics(now - last_profile, swaps - last_swaps);
+            last_swaps = swaps;
             last_profile = now;
             keep_clocks();
         }

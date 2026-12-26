@@ -1,13 +1,15 @@
 // The main thread's time per guest frame, by phase of the game's main loop (sub_82279648): each direct callee is wrapped
 // with a timer (waits included). switch_nx.cpp prints the line every 2 s. It says what a CPU-bound frame is made of:
 // sub_82278110 = the simulation steps (ReadGuestClock in src/gpu/deko3d_backend.cpp), sub_82278418 = the actor lists.
-// ponytail: diagnostics for the 60 fps work, about 20 timer reads a frame; delete the file when that is done.
+// Measurement runs only (file prof). ponytail: diagnostics for the 60 fps work; delete the file when that is done.
 #include <rex/hook.h>
 
 #include <switch.h>
 
 #include <algorithm>
 #include <cstdio>
+
+extern "C" volatile int rex_nx_waitprof;  // switch_nx.cpp
 
 namespace {
 
@@ -41,6 +43,7 @@ Phase& Register(const char* name) {
   REX_EXTERN(__imp__sub_##f);                  \
   static Phase& phase_##f = Register(#f);      \
   REX_HOOK_RAW(sub_##f) {                      \
+    if (!rex_nx_waitprof) return __imp__sub_##f(ctx, base); \
     Timer timer(phase_##f);                    \
     __imp__sub_##f(ctx, base);                 \
   }

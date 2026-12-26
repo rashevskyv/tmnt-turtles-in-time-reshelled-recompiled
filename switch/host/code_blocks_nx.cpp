@@ -2,7 +2,7 @@
 //
 // hbloader maps the NRO from the start of its heap at any address, so virtual and physical addresses do not agree modulo 2 MB
 // and the kernel takes 4 KB pages. Here the same bytes are copied to a place in the heap that does agree and mapped at the same
-// address. From switch_code_blocks.cpp of the reNut port, which moves all the code (+2 to +4 % fps in the Torchlight port, for
+// address. From sdk/src/ui/switch_code_blocks.cpp of renut_nx_ultimate_base (BSD-3-Clause, (c) 2026 ChanseyIsTheBest), which moves all the code (+2 to +4 % fps in the Torchlight port, for
 // the size of the code in RAM). Two things differ: only the hot part moves, and the old copy comes back before the game returns
 // to hbloader, whose own unmap needs it (rex_nx_quick_exit).
 //

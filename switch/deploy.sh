@@ -1,6 +1,6 @@
 #!/bin/bash
 # Copies the staged Switch build to the console and verifies every file by SHA-1 (run in WSL as root).
-#   switch/deploy.sh [push|clean|game|logs]   console: TMNT_FTP=ip:port (default 192.168.50.69:5000)
+#   switch/deploy.sh [push|clean|game|logs]   console: TMNT_FTP=ip:port
 # push: tmnt.nro (NACP version checked first) and the deko3d marker, each through switch/push_verified.sh (.part
 #       upload, read-back, SHA-1, rename). Then clean. The shaders are inside the NRO (romfs:/shaders/).
 # clean: deletes older versions, /switch/tmnt-<number>*.nro and /switch/tmnt-<number>*/tmnt*.nro with the empty folder:
@@ -9,7 +9,7 @@
 # logs: tmnt_log_<build id>.txt, tmnt_rex_log.txt and tmnt_stacks_<build id>.bin -> switch/logs/ (git-ignored).
 set -eu
 cd "$(dirname "$0")/.."
-export CLX_FTP=${TMNT_FTP:-192.168.50.69:5000}
+export CLX_FTP=${TMNT_FTP:?set it to ip:port of the FTP server on the console}
 BUILD=${SWITCH_BUILD_DIR:-${TMNT_ROOT:-/root/tmntu}/src/out/build/switch}
 STAGE=$BUILD/stage
 GAME=${TMNT_GAME_DIR:-${TMNT_ROOT:-/root/tmntu}/src/game/extracted}

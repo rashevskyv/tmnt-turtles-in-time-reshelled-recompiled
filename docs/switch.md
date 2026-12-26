@@ -9,35 +9,52 @@ A homebrew NRO for a Switch running Atmosphère, built from the same recompiled 
 | --- | --- |
 | `/switch/tmnt/tmnt.nro` | The program (start it from hbmenu, with full RAM: hold R while you open a game) |
 | `/switch/tmnt/game/` | Your package's files: `default.xex`, `TMNT_r.xex`, `Data/`, ... (the same files as the PC `game` folder) |
-| `/switch/tmnt/deko3d`, `/switch/tmnt/shaders/` | The renderer marker and its compiled shaders |
-| `/switch/tmnt/tmnt_log_<build id>.txt` | The log of each build (`<version>-<build time>`); the newest one is the last run |
+| `/switch/tmnt/settings.txt` | Your settings; the game writes it when the settings menu closes |
+| `/switch/tmnt/tmnt_log_<build id>.txt` | The log of a build (`<version>-<build time>`); each start adds to it, up to 4 MB. Send it with a bug report |
 
-The licence is the full game (`--license_mask`, as `config/tmnt_turtles_in_time_reshelled.toml` on PC).
-Rumble works. **L3 + R3** opens the settings menu: frame rate, rumble, volume, fps counter,
-skip intro and the language (en, fr, de, it, es, pt-BR; the last two after a restart).
+The compiled shaders are inside the NRO. The full game runs without an unlock file.
+
+### Controls and settings
+
+In the game the buttons have the places of the Xbox 360 pad: the bottom button (B) is the 360's A, the right one (A) is its B,
+the left one (Y) is its X, the top one (X) is its Y. In menus **A** confirms and **B** cancels. The button pictures in the game
+are the Xbox ones. Rumble works.
+
+**L3 + R3** opens and closes the settings menu:
+
+| Item | Values |
+| --- | --- |
+| FRAME RATE | 30 (default) or 60, see below |
+| RESOLUTION * | 720P (default) or 540P |
+| RUMBLE | on (default) or off |
+| VOLUME | 0 to 100 |
+| FPS COUNTER | on (default) or off |
+| SKIP INTRO * | off (default) or on |
+| LANGUAGE * | en, fr, de, it, es, pt-BR |
+| EXIT GAME | back to hbmenu |
+
+Items with * work after a restart.
 The game hooks of the PC build are in, except online play: the FIRE menu has no Xbox Live entries.
 
 ### Frame rate and speed
 
-The game counts its frames for its time (console 0.50): full speed needs 60 guest frames a second, shown or not.
-Both modes of the menu keep them. **30** draws one frame per 33.3 ms. **60** draws each frame the GPU has a free slot for.
-The counter shows the shown fps, the game speed in percent (guest frames against 60 a second), and the CPU and GPU times.
-
-- Speed 100 % and low fps: the GPU is the limit. Speed under 100 %: the CPU is.
-- The log has the same as `[speed]` (per 300 level frames) and `[nx] dk time/s` lines.
+The game measures real time, so it runs at its normal speed at any frame rate. **30** shows one frame per 33.3 ms and holds it.
+**60** shows every frame the console can make: menus and calm scenes run at 60, fights at about 50.
+The counter shows the fps, the share of the mode's frame rate that is reached, and the CPU and GPU times.
+The log has the same as `[speed]` (per 300 level frames) and `[nx] dk time/s` lines.
 
 Empty files in `/switch/tmnt/` for a measurement run (delete them afterwards, the first two slow the game):
 
 | File | Effect |
 | --- | --- |
 | `dk_trail` | `dk_gpu_times_<n>.txt`: the GPU time of each step of the first level frames |
-| `prof` | PC sampler and wait profile in the log; resolve it with the ELF of the same build (`$TMNT_ROOT/elf`) |
+| `prof` | memory test at the start, thread, wait and phase times in the log, call stacks in `tmnt_stacks_<build id>.bin` (`tools/stacks.py` reads them with the ELF of the same build) |
 | `dk_no_color_comp` | colour targets without hardware compression, for an A/B |
 
 ### GPU fault capture
 
 Create an empty `/switch/tmnt/dk_gpu_checkpoints` file on the SD card and restart the game.
-Save any previous `dk_gpu_fault.txt` and `dk_gpu_pending.txt` before testing.
+Save any previous `dk_gpu_fault_<n>.txt` and `dk_gpu_pending.txt` before testing.
 Reproduce the fault, then collect the new reports and the newest `tmnt_log_<build id>.txt` from the same folder.
 The report shows the last completed checkpoint and the next checkpoint in the command list.
 If the fence stays busy for 120 skipped frames, `dk_gpu_pending.txt` records a snapshot while the GPU may still be running.
@@ -56,7 +73,8 @@ The build runs in WSL or Linux with devkitPro (devkitA64, libnx, deko3d, uam) an
    `switch/sdk-edits-tmnt.py` to the SDK, runs codegen and builds `tmnt.nro` plus `stage/` (the NRO, the
    shaders as DKSH). The hbmenu icon is made from your `banner.png` and `title_icon.png` (kept outside git).
    `TMNT_LTO=ON switch/build.sh` builds with link-time optimisation into `out/build/switch-lto` (opt-in, not timed yet).
-4. `switch/deploy.sh push` copies the stage to the console over FTP; every file is read back and checked by SHA-1.
+4. `TMNT_FTP=<ip>:<port> switch/deploy.sh push` copies the NRO to the console over FTP, reads it back, checks its SHA-1 and
+   deletes older `tmnt-<version>` entries from `/switch`.
 
 ## How it is put together
 

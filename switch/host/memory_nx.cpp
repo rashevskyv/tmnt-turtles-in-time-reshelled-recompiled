@@ -148,7 +148,7 @@ void check_mirror(uint8_t* block, const Mirror& m) {
 
 // A block that the guest sees at more than one address. Heap memory can not be mapped twice, a code alias of it can:
 // heap -> svcMapProcessCodeMemory (the shadow) -> R/W -> svcMapProcessMemory of the shadow into each view. The route of
-// renut_nx_ultimate_base/sdk/src/core/guest_memory_switch.cpp. It needs the process handle from hbloader: a pseudo
+// renut_nx_ultimate_base/sdk/src/core/guest_memory_switch.cpp (BSD-3-Clause, (c) 2026 ChanseyIsTheBest). It needs the process handle from hbloader: a pseudo
 // handle gives 0xE401 (invalid handle).
 void map_mirrored_block(Block& block, uint8_t* at) {
     const Handle self = envGetOwnProcessHandle();
