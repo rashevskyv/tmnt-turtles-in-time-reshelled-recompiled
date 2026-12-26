@@ -982,8 +982,8 @@ extern "C" void userAppInit(void) {
     all_cores = access("sdmc:/switch/tmnt/core12", F_OK) != 0;
     std::printf("[nx] guest threads on cores %s (file sdmc:/switch/tmnt/core12 = 1-2)\n", all_cores ? "0-2" : "1-2");
     std::printf("[nx] thread placement %s\n", pinning ? "on (sdmc:/switch/tmnt/nopin turns it off)" : "off (nopin)");
-    // Is the guest arena's memory as fast as malloc memory? (membench_nx.cpp, ~1 s, once.)
-    rex_nx_membench();
+    // Is the guest arena's memory as fast as malloc memory? (membench_nx.cpp, ~1 s, once; in a measurement run only.)
+    if (rex_nx_waitprof) rex_nx_membench();
 }
 
 // Cores and priorities by thread name (Horizon: lower number = more urgent; only 0x3B is time-sliced,
