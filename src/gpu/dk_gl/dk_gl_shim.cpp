@@ -82,11 +82,12 @@ struct ImageData {
   uint32_t w = 0, h = 0;
   DkImageFormat fmt = DkImageFormat_None;
   bool depth = false;
+  uint8_t levels = 0;  // 0 = a 2D image; else a cube map
 };
 static_assert(sizeof(ImageData) <= sizeof(DkImage), "image storage");
 struct LayoutData {
   DkImageFormat fmt;
-  uint32_t w, h, flags;
+  uint32_t w, h, flags, levels;  // levels: ImageData's
 };
 static_assert(sizeof(LayoutData) <= sizeof(DkImageLayout), "layout storage");
 struct ImageDescData {
@@ -382,7 +383,8 @@ GLuint SamplerFor(const SamplerDescData& s) {
   if (it != G.samplers.end()) return it->second;
   GLuint id;
   glGenSamplers(1, &id);
-  glSamplerParameteri(id, GL_TEXTURE_MIN_FILTER, s.min == DkFilter_Linear ? GL_LINEAR : GL_NEAREST);
+  const bool mips = s.mip == DkMipFilter_Linear;  // only cube maps have more than one level here
+  glSamplerParameteri(id, GL_TEXTURE_MIN_FILTER, s.min == DkFilter_Linear ? (mips ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR) : (mips ? GL_NEAREST_MIPMAP_LINEAR : GL_NEAREST));
   glSamplerParameteri(id, GL_TEXTURE_MAG_FILTER, s.mag == DkFilter_Linear ? GL_LINEAR : GL_NEAREST);
   glSamplerParameteri(id, GL_TEXTURE_WRAP_S, WrapOf(s.wrap[0]));
   glSamplerParameteri(id, GL_TEXTURE_WRAP_T, WrapOf(s.wrap[1]));
@@ -636,12 +638,13 @@ void RunDraw(DkPrimitive prim, uint32_t count, uint32_t first, int32_t vertex_of
     const SamplerDescData* s = reinterpret_cast<const SamplerDescData*>(sdesc);
     if (!d->image) continue;
     glActiveTexture(GL_TEXTURE0 + i);
-    glBindTexture(GL_TEXTURE_2D, d->image->tex);
+    const GLenum target = d->image->levels ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
+    glBindTexture(target, d->image->tex);
     GLint sw[4] = {SwizzleOf(d->swizzle[0]), SwizzleOf(d->swizzle[1]), SwizzleOf(d->swizzle[2]), SwizzleOf(d->swizzle[3])};
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, sw[0]);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, sw[1]);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, sw[2]);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, sw[3]);
+    glTexParameteri(target, GL_TEXTURE_SWIZZLE_R, sw[0]);
+    glTexParameteri(target, GL_TEXTURE_SWIZZLE_G, sw[1]);
+    glTexParameteri(target, GL_TEXTURE_SWIZZLE_B, sw[2]);
+    glTexParameteri(target, GL_TEXTURE_SWIZZLE_A, sw[3]);
     glBindSampler(i, SamplerFor(*s));
   }
   // Vertex attributes.
@@ -998,9 +1001,11 @@ void dkCmdBufCopyImage(DkCmdBuf c, DkImageView const* src, DkImageRect const* sr
   const ImageData* s = reinterpret_cast<const ImageData*>(src->pImage->_storage);
   const ImageData* d = reinterpret_cast<const ImageData*>(dst->pImage->_storage);
   DkImageRect a = *sr, b = *dr;
+  const int level = dst->mipLevelOffset;
   c->ops.push_back([=] {
     if (s->internal == d->internal && !s->depth) {
-      glCopyImageSubData(s->tex, GL_TEXTURE_2D, 0, int(a.x), int(a.y), 0, d->tex, GL_TEXTURE_2D, 0, int(b.x), int(b.y), 0, int(a.width), int(a.height), 1);
+      glCopyImageSubData(s->tex, GL_TEXTURE_2D, 0, int(a.x), int(a.y), 0, d->tex, d->levels ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D, level, int(b.x), int(b.y), int(b.z),
+                         int(a.width), int(a.height), 1);
     } else {
       glBindFramebuffer(GL_READ_FRAMEBUFFER, G.fbo_read);
       glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->tex, 0);
@@ -1024,17 +1029,19 @@ void dkCmdBufCopyBufferToImage(DkCmdBuf c, DkCopyBuf const* src, DkImageView con
   const ImageData* d = reinterpret_cast<const ImageData*>(dst->pImage->_storage);
   DkCopyBuf cb = *src;
   DkImageRect r = *rect;
+  const int level = dst->mipLevelOffset;
   c->ops.push_back([=] {
     FormatInfo fi;
     if (!FormatOf(d->fmt, fi)) return;
     const uint8_t* p = HostPtr(cb.addr);
     if (!p) return;
-    glBindTexture(GL_TEXTURE_2D, d->tex);
+    const GLenum target = d->levels ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + r.z : GL_TEXTURE_2D;
+    glBindTexture(d->levels ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D, d->tex);
     if (fi.compressed) {
       uint32_t bw = (r.width + 3) / 4, bh = (r.height + 3) / 4;
-      glCompressedTexSubImage2D(GL_TEXTURE_2D, 0, int(r.x), int(r.y), int(r.width), int(r.height), fi.internal, GLsizei(bw * bh * fi.block_bytes), p);
+      glCompressedTexSubImage2D(target, level, int(r.x), int(r.y), int(r.width), int(r.height), fi.internal, GLsizei(bw * bh * fi.block_bytes), p);
     } else {
-      glTexSubImage2D(GL_TEXTURE_2D, 0, int(r.x), int(r.y), int(r.width), int(r.height), fi.format, fi.type, p);
+      glTexSubImage2D(target, level, int(r.x), int(r.y), int(r.width), int(r.height), fi.format, fi.type, p);
     }
     CheckGl("upload");
   });
@@ -1116,6 +1123,7 @@ void dkImageLayoutInitialize(DkImageLayout* obj, DkImageLayoutMaker const* m) {
   l->w = m->dimensions[0];
   l->h = m->dimensions[1];
   l->flags = m->flags;
+  l->levels = m->type == DkImageType_Cubemap ? m->mipLevels : 0;
 }
 uint64_t dkImageLayoutGetSize(DkImageLayout const* obj) {
   const auto* l = reinterpret_cast<const LayoutData*>(obj->_storage);
@@ -1140,6 +1148,13 @@ void dkImageInitialize(DkImage* obj, DkImageLayout const* layout, DkMemBlock, ui
   d->internal = fi.internal;
   d->depth = fi.depth;
   glGenTextures(1, &d->tex);
+  if (l->levels) {
+    d->levels = uint8_t(l->levels);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, d->tex);
+    glTexStorage2D(GL_TEXTURE_CUBE_MAP, int(l->levels), fi.internal, int(l->w), int(l->h));
+    CheckGl("cube create");
+    return;
+  }
   glBindTexture(GL_TEXTURE_2D, d->tex);
   glTexStorage2D(GL_TEXTURE_2D, 1, fi.internal, int(l->w), int(l->h));
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
