@@ -1796,10 +1796,10 @@ class Deko3dCommandProcessor : public CommandProcessor {
       std::sort(shown_ms_.begin(), shown_ms_.end());
       const size_t sn = shown_ms_.size();
       const size_t le34 = std::upper_bound(shown_ms_.begin(), shown_ms_.end(), 34.0) - shown_ms_.begin();
-      std::printf("[nx] dk time/s: guest %.1f fps, draws+resolves %.0f ms, acquire %.0f ms, fence wait %.0f ms, gpu %.0f ms/%u frames, over %u frames (%.0f ms window); "
+      std::printf("[nx] dk time/s: guest %.1f fps, main thread %.1f ms, draws+resolves %.0f ms, acquire %.0f ms, fence wait %.0f ms, gpu %.0f ms/%u frames, over %u frames (%.0f ms window); "
                   "draw phases ms: sync %.0f setup %.0f tex %.0f state %.0f vtx %.0f uni %.0f draw %.0f; uniform uploads vs %u ps %u sys %u; vertex data copied %u KB cached %u KB reused %u KB, frame data peak %u KB; texture bind hits %u; late writes %u; "
                   "shown %zu: interval p50 %.1f p95 %.1f ms, %zu%% <= 34 ms\n",
-                  guest_fps, t_draw_ms_, t_acquire_ms_, t_fence_ms_, t_gpu_ms_, gpu_frames_, hud_window_swaps_, elapsed * 1000.0, t_phase_ms_[0], t_phase_ms_[1],
+                  guest_fps, rex_nx_main_busy_ms, t_draw_ms_, t_acquire_ms_, t_fence_ms_, t_gpu_ms_, gpu_frames_, hud_window_swaps_, elapsed * 1000.0, t_phase_ms_[0], t_phase_ms_[1],
                   t_phase_ms_[2], t_phase_ms_[3], t_phase_ms_[4], t_phase_ms_[5], t_phase_ms_[6], uni_uploads_[0], uni_uploads_[1],
                   uni_uploads_[2], vtx_copied_bytes_ >> 10, vtx_cached_bytes_ >> 10, vtx_reused_bytes_ >> 10, data_peak_ >> 10, texbind_hits_, late_writes_, sn, sn ? shown_ms_[sn / 2] : 0.0, sn ? shown_ms_[sn * 95 / 100] : 0.0, sn ? le34 * 100 / sn : 0);
       // Every 10th window: what the port holds. All of it is bounded: the pools are created once at their full size

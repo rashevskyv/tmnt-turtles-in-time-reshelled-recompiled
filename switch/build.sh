@@ -68,6 +68,11 @@ if [ ! -f "$SRC/generated/default/sources.cmake" ] || [ "$(cat "$SRC/generated/.
     python3 "$BASE_TOOLS/loop_barriers.py" "$SRC/generated/default" "$SRC/generated/tmnt_r"
     echo "$CG_STAMP" > "$SRC/generated/.tmnt-codegen-stamp"
 fi
+# The codegen drops the game's own cache hints (PhysX, D3D): give them back, a 128-byte line of the 360 is two here. Same line
+# and no branch, so a recorded profile stays valid. An r0 in the first place means 0.
+HINTS=$(awk '/^\t\/\/ dcbt(st)? r/{print FILENAME; nextfile}' "$SRC"/generated/{default,tmnt_r}/*.cpp)
+[ -z "$HINTS" ] || sed -i -E -e '/^\t\/\/ dcbt(st)? r/{s/ r0,/ 0,/; s/r([0-9]+)/ctx.r\1.u32/g;
+    s/^\t\/\/ dcbt(st)? ([^,]+),([^ ]+) *$/\t{ const uint8_t* line = REX_RAW_ADDR((\2 + \3) \& ~127u); __builtin_prefetch(line, W\1); __builtin_prefetch(line + 64, W\1); }/; s/Wst/1/g; s/W\)/0)/g}' $HINTS
 
 COUNT=$(git -c safe.directory="*" -C "$GIT_DIR" rev-list --count HEAD 2>/dev/null || echo 0)
 SHA=$(git -c safe.directory="*" -C "$GIT_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo unknown)
