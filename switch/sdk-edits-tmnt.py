@@ -30,6 +30,48 @@ def edit(rel, pairs):
         changed.append(rel)
 
 
+# The static module TMNT_r (the game's compiled scripts). sdk-edits.py has this too, but patch 0082 rewrote the text it looks for,
+# so up to 0.168 no Switch build ever loaded it ("no dynamic libraries on the Switch") and the console interpreted every script.
+edit('src/system/kernel_state.cpp', [
+    ('    if (!library_local.Load(RecompiledModuleLibraryPath(recomp->shared_lib_name),' + NL,
+     '    // The file switches the compiled scripts off: the engine interprets them, as in every build up to 0.168.' + NL +
+     '    const bool nx_static = recomp->static_register && access("sdmc:/switch/tmnt/no_tmnt_r", F_OK) != 0;' + NL +
+     '    if (!nx_static &&' + NL +
+     '        !library_local.Load(RecompiledModuleLibraryPath(recomp->shared_lib_name),' + NL),
+    ('          library_local.GetRawSymbol("ReXModule_Register"));' + NL,
+     '          nx_static ? recomp->static_register : library_local.GetRawSymbol("ReXModule_Register"));' + NL),
+    ('          reinterpret_cast<GetImageInfoFn>(library_local.GetRawSymbol("ReXModule_GetImageInfo"));' + NL,
+     '          nx_static ? reinterpret_cast<GetImageInfoFn>(recomp->static_image_info)' + NL +
+     '                    : reinterpret_cast<GetImageInfoFn>(library_local.GetRawSymbol("ReXModule_GetImageInfo"));' + NL),
+    ('#include <dlfcn.h>' + NL, '#include <dlfcn.h>' + NL + '#include <unistd.h>' + NL),
+])
+# A call from one module into another (every engine call of a compiled script) took a lock and searched a hash map of 37,000
+# functions. The modules' own tables in guest memory hold the same pointers: read them first.
+edit('src/system/function_dispatcher.cpp', [
+    ('PPCFunc* ResolveIndirectFunction(uint32_t guest_address) {' + NL,
+     '// The function tables of the loaded modules, read without a lock. size is written last and is 0 for a module that is gone.' + NL +
+     'static struct { uint32_t code_base; PPCFunc** slots; std::atomic<uint32_t> size; } g_module_slots[4];' + NL + NL +
+     'PPCFunc* ResolveIndirectFunction(uint32_t guest_address) {' + NL +
+     '  for (const auto& m : g_module_slots) {' + NL +
+     '    const uint32_t size = m.size.load(std::memory_order_acquire), at = guest_address - m.code_base;' + NL +
+     '    if (at < size && m.slots[at / 4]) return m.slots[at / 4];' + NL +
+     '  }' + NL),
+    ('  if (is_entrypoint) {' + NL + '    entrypoint_code_base_ = code_base;' + NL + '  }' + NL,
+     '  for (auto& m : g_module_slots) {' + NL +
+     '    if (m.size.load(std::memory_order_relaxed)) continue;' + NL +
+     '    m.code_base = code_base;' + NL +
+     '    m.slots = memory_->TranslateVirtual<PPCFunc**>(new_table_base);' + NL +
+     '    m.size.store(code_size + kThunkReserveSize, std::memory_order_release);' + NL +
+     '    break;' + NL +
+     '  }' + NL + NL +
+     '  if (is_entrypoint) {' + NL + '    entrypoint_code_base_ = code_base;' + NL + '  }' + NL),
+    ('  for (uint32_t addr : it->second.addresses) {' + NL + '    function_table_.erase(addr);' + NL,
+     '  for (auto& m : g_module_slots)' + NL +
+     '    if (m.code_base == it->second.code_base) m.size.store(0, std::memory_order_release);' + NL +
+     '  for (uint32_t addr : it->second.addresses) {' + NL + '    function_table_.erase(addr);' + NL),
+    ('#include <rex/assert.h>' + NL, '#include <atomic>' + NL + '#include <rex/assert.h>' + NL),
+])
+
 # 0009 guest_wake.cpp: REX_PLATFORM_LINUX is also set on the Switch, which has no <linux/futex.h>.
 # Nothing on the Switch blocks on a guest word, so the wake stays a no-op there.
 edit('src/graphics/guest_wake.cpp', [
