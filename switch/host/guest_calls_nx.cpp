@@ -332,3 +332,62 @@ REX_HOOK_RAW(sub_82364A50) {
               ms[0] / n[0], ms[1] / n[1], n[0], n[1]);
   ms[0] = ms[1] = items = n[0] = n[1] = 0;
 }
+
+// The movie reader has a pool with one worker, and the game queues one job {sub_821D66B0, movie + 244} for it at each frame call. In PC
+// runs that draw from the first swap two waits of the game did not end: the worker slept while a job was queued (cause not found), or
+// no job was queued while the buffer was short. Not seen on the console. So both waits are done here first: the worker is woken again
+// after 100 ms, and a missing job is queued.
+REX_EXTERN(sub_824F0188);  // (pool): sets the event its worker sleeps on
+
+// Wakes the pool's worker, or queues the job of `movie`. The caller's registers stay.
+static void Nudge(PPCContext& ctx, uint8_t* base, uint32_t pool, uint32_t movie) {
+  const auto r3 = ctx.r3, r4 = ctx.r4, r5 = ctx.r5;
+  const uint32_t sp = ctx.r1.u32;
+  const uint64_t lr = ctx.lr;
+  ctx.r1.u32 = sp - 176;
+  Put(base, sp - 176, sp);
+  ctx.r3.u64 = pool;
+  if (movie) {
+    Put(base, sp - 96, 0x821D66B0);
+    Put(base, sp - 92, movie + 244);
+    ctx.r4.u64 = sp - 96;
+    sub_824D9760(ctx, base);
+  } else {
+    sub_824F0188(ctx, base);
+  }
+  static unsigned n;
+  if (n++ < 8) std::printf("[movie] the game waits: %s\n", movie ? "no job is queued, one more" : "a job is queued, the worker is woken again");
+  ctx.r1.u32 = sp;
+  ctx.r3 = r3, ctx.r4 = r4, ctx.r5 = r5;
+  ctx.lr = lr;
+}
+
+REX_EXTERN(__imp__sub_82204450);
+REX_HOOK_RAW(sub_82204450) {  // (file, destination, bytes): the next bytes of the movie
+  const uint32_t movie = Get(base, 0x82B06E6C), need = ctx.r5.u32;
+  if (movie && Get(base, movie + 292) && Get(base, movie + 304) && Get(base, movie + 308)) {
+    using Clock = std::chrono::steady_clock;
+    const uint32_t pool = Get(base, movie + 308);
+    // Signed, as the game compares: at the start `loaded` (+296) is 0 and `position` (+160) is past the header.
+    auto more = [&] { return int32_t(Get(base, movie + 296) - Get(base, movie + 160) - need) < 0 && Get(base, movie + 296) < Get(base, movie + 252); };
+    for (auto due = Clock::now() + std::chrono::milliseconds(100); more(); std::this_thread::sleep_for(std::chrono::milliseconds(1))) {
+      const bool none = !Get(base, pool + 12);
+      if (!none && (Clock::now() < due || !Get(base, pool + 4))) continue;  // the worker is reading
+      Nudge(ctx, base, pool, none ? movie : 0);
+      due = Clock::now() + std::chrono::milliseconds(100);
+    }
+  }
+  __imp__sub_82204450(ctx, base);
+}
+
+REX_EXTERN(__imp__sub_821D6A58);
+REX_HOOK_RAW(sub_821D6A58) {  // (movie, ...): the close waits until the pool has no job
+  using Clock = std::chrono::steady_clock;
+  const uint32_t pool = Get(base, ctx.r3.u32 + 308);
+  for (auto due = Clock::now() + std::chrono::milliseconds(100); pool && int32_t(Get(base, pool + 12)) > 0; std::this_thread::sleep_for(std::chrono::milliseconds(1))) {
+    if (Clock::now() < due || !Get(base, pool + 4)) continue;
+    Nudge(ctx, base, pool, 0);
+    due = Clock::now() + std::chrono::milliseconds(100);
+  }
+  __imp__sub_821D6A58(ctx, base);
+}
