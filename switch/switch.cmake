@@ -169,6 +169,9 @@ if(TMNT_PGO)
     endforeach()
     message(STATUS "tmnt: PGO ${TMNT_PGO}")
 endif()
+# 36,900 calls in a row that run once at the start: the optimiser needs 18 minutes for this one file.
+set_property(SOURCE ${CMAKE_SOURCE_DIR}/generated/default/tmnt_turtles_in_time_reshelled_register.cpp TARGET_DIRECTORY tmnt_recomp
+             APPEND PROPERTY COMPILE_OPTIONS -O0)
 # nx_create_nro ignores NAME/AUTHOR/VERSION: the NACP is generated here and handed to it.
 nx_generate_nacp(tmnt.nacp NAME "TMNT Re-Shelled" AUTHOR "tmnt-recomp" VERSION "${TMNT_VERSION}")
 # The hbmenu icon: the logo and title thumbnail from the player's own game files (tools/game_icon.py, switch/build.sh).
