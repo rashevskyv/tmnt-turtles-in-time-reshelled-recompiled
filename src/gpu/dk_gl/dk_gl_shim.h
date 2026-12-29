@@ -6,3 +6,6 @@
 void dkShaderInitializeGlsl(DkShader* obj, DkStage stage, const char* text);
 // Writes the image (RGBA8 contents) as a PPM file; debug only.
 void dkglDumpImage(const DkImage* image, const char* path);
+
+// Which state the next dumped frame is drawn in (TMNT_DK_AB): dumped frame k gets state k % n.
+extern "C" uint32_t dkglAbState(uint32_t n);

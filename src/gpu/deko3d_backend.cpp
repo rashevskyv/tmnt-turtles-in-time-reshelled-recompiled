@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <thread>
@@ -625,6 +626,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     Log("a target becomes a texture: %s barrier (file dk_full_barriers)", to_texture_ == DkBarrier_Full ? "full" : "fragment");
     light_tiles_ = access((debug_dir + "dk_no_tiles").c_str(), F_OK) != 0;
     Log("light passes: tiled cache %s (file dk_no_tiles)", light_tiles_ ? "on" : "off");
+    one_light_pass_ = access((debug_dir + "dk_no_lights").c_str(), F_OK) != 0;
     probe_ = access((debug_dir + "dk_probe").c_str(), F_OK) == 0;
 #ifdef TMNT_DK_GL
     if (std::getenv("TMNT_DK_PROBE")) probe_ = true;
@@ -696,6 +698,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
     if (!depth_fs_) Log("no depthcopy.frag.dksh: depth resolves are ignored");
     restore_fs_ = LoadDksh(shader_dir_ + "depthrestore.frag.dksh", restore_fs_shader_);
     if (!restore_fs_) Log("no depthrestore.frag.dksh: depth restore draws are skipped");
+    one_light_pass_ = one_light_pass_ && LoadDksh(shader_dir_ + "lights.frag.dksh", lights_fs_shader_);
+    Log("lights of the scene: %s (file dk_no_lights)", one_light_pass_ ? "one pass for all" : "one pass each");
     Log("deko3d backend up: shaders from %s (%s present shaders), %u MB images, %u MB data per frame",
         shader_dir_.c_str(), present_vs_ && present_fs_ ? "with" : "WITHOUT", kImagePoolBytes >> 20, kFrameDataBytes >> 20);
     BeginFrame();
@@ -839,7 +843,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     bool writes_color = color_mask != 0;
     bool writes_depth = dc.z_enable && dc.z_write_enable;
     if (!writes_color && !writes_depth && !dc.stencil_enable) { skipped_++; return true; }
-    if (IsClearDraw(vs, ps, prim_type)) return ClearDraw(index_count, mode);
+    if (IsClearDraw(vs, ps, prim_type)) { CloseLights(); return ClearDraw(index_count, mode); }
     // A draw that writes neither colour nor depth writes the stencil (a mask, e.g. the HUD health bar of the FIRE
     // clip). It runs with the colour mask 0, so the pixel shader's variant without colour outputs (variant bit 2).
     // ponytail: console 0.88 spent 21 ms of a 96 ms level frame on these draws; the swap line counts them.
@@ -849,6 +853,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
       if (no_stencil_) return true;
     }
     if (!vs->loaded || !ps->loaded) { missing_draws_++; frame_missing_++; return true; }
+    const Light light = lights_ ? TakeLight(regs, *vs, *ps) : Light::kDraw;
+    if (light == Light::kTaken) return true;
     DkPrimitive prim;
     bool rects;
     if (!PrimitiveOf(prim_type, prim, rects)) { LogOnce("prim", "unsupported primitive type %u", uint32_t(prim_type)); skipped_++; return true; }
@@ -1174,7 +1180,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
       ds.stencilBackFailOp = StencilOpOf(bf ? dc.stencilfail_bf : dc.stencilfail);
       ds.stencilBackDepthFailOp = StencilOpOf(bf ? dc.stencilzfail_bf : dc.stencilzfail);
       ds.stencilBackPassOp = StencilOpOf(bf ? dc.stencilzpass_bf : dc.stencilzpass);
-      const auto front = regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK);
+      auto front = regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK);
+      if (light == Light::kNoVolume) front.stencilref = front.stencilmask = 1;
       const auto back = bf ? regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK_BF) : front;
       dkCmdBufSetStencil(cmd, DkFace_Front, front.stencilwritemask, front.stencilref, front.stencilmask);
       dkCmdBufSetStencil(cmd, DkFace_Back, back.stencilwritemask, back.stencilref, back.stencilmask);
@@ -1227,6 +1234,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     if (!depth_restore && (variant & 1))
       for (uint32_t k = 0; k < ps->bool_count; k++)
         if (value[4] == ps->bool_value[k] && ps->bool_loaded[k][variant >> 1]) { fs = &ps->bool_variant[k][variant >> 1]; bool_k = int(k); }
+    if (variant == 1 && OpenLights(f, cmd, regs, *vs, *ps)) fs = &lights_fs_shader_;
     // The pixel shader's bool constants (the words it reads, masked by its bitmap), the alpha test and the variant, once
     // per combination: what bool-constant variants of a shader have to cover.
     {
@@ -2271,9 +2279,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
   // level frames: as usual, state 1, as usual, state 2, ... A state's window is compared with the two usual ones next to it,
   // so a scene that changes slowly cancels out. The frames at both ends of a window do not count: up to three frames are on
   // their way when the state changes. Every other wrong picture in such a run is the probe's.
-  enum Probe : uint32_t { kPUsual, kPNoTiles, kPTile32, kPTile128, kPTile256, kPTileDeferred, kPCount };
-  static constexpr const char* kProbeNames[kPCount] = {"as usual (tiled cache 64x64, light passes)", "no tiled cache", "tiles 32x32", "tiles 128x128", "tiles 256x256",
-                                                       "tiles 64x64 from the first deferred pass on"};
+  enum Probe : uint32_t { kPUsual, kPNoTiles, kPLightPasses, kPCount };
+  static constexpr const char* kProbeNames[kPCount] = {"as usual (tiled cache 64x64, light passes)", "no tiled cache", "one pass for each light"};
   static constexpr uint32_t kProbeFrames = 14;
   void ProbeFrame(Frame& f) {
     f.probe_slot = UINT32_MAX;
@@ -2300,10 +2307,116 @@ class Deko3dCommandProcessor : public CommandProcessor {
     tiles_ = size;
   }
   void LightTiles(DkCmdBuf cmd, uint64_t ps) {
-    static constexpr uint32_t kSizes[kPCount] = {64, 0, 32, 128, 256, 64};
     if (ps == 0x33B16127B4C6FDD8ull) Tiles(cmd, 0);
-    else if (light_tiles_ && ps == (probe_state_ == kPTileDeferred ? 0x6255201FC3BDEA69ull : 0x6E31337F0388ED0Bull)) Tiles(cmd, kSizes[probe_state_]);
+    else if (light_tiles_ && ps == kSunPs) Tiles(cmd, probe_state_ == kPNoTiles ? 0 : 64);
   }
+
+  // One pass for all lights (lights.frag). The game draws the sun (a screen pass), then for every spot and point a stencil volume
+  // and one more screen pass that reads the same four textures. Here the sun's draw does them all: the draws after it are left out,
+  // and their constants go into a block the GPU reads when the frame is submitted. Outside its volume a light is 0 by its own
+  // falloff, so the volumes are not needed. What is not such a pair of draws ends it.
+  // Off: the file dk_no_lights.
+  static constexpr uint64_t kSunPs = 0x6E31337F0388ED0Bull, kSpotPs = 0x679C6505A95966EFull, kPointPs = 0xA2A58CC8B2938BB8ull;
+  static constexpr uint32_t kMaxLights = 16;  // lights.frag
+  struct LightBlock { uint32_t count[4]; float light[kMaxLights][16]; };
+  enum class Light { kDraw, kTaken, kNoVolume };
+  // What the lights must have in common with the sun: target, blending, stencil, viewport, the four textures, and in the vertex
+  // shader the ray through a pixel (c6) and the position (c255).
+  using LightState = std::array<uint32_t, 3 + 2 + 3 + 1 + 8 + 8 + 24 + 8>;
+  static LightState LightStateOf(const RegisterFile& regs) {
+    static constexpr struct { uint32_t first, count; } kSpans[] = {
+        {XE_GPU_REG_RB_SURFACE_INFO, 3}, {XE_GPU_REG_PA_SC_SCREEN_SCISSOR_TL, 2}, {XE_GPU_REG_PA_SC_WINDOW_OFFSET, 3}, {XE_GPU_REG_RB_COLOR_MASK, 1},
+        {XE_GPU_REG_RB_STENCILREFMASK, 8},  // and the viewport
+        {XE_GPU_REG_RB_DEPTHCONTROL, 8}, {XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + 12 * 6, 24},
+        {XE_GPU_REG_SHADER_CONSTANT_000_X + 6 * 4, 4}, {XE_GPU_REG_SHADER_CONSTANT_000_X + 255 * 4, 4}};
+    LightState state{};
+    uint32_t n = 0;
+    for (const auto& s : kSpans) std::memcpy(&state[n], &regs.values[s.first], s.count * 4), n += s.count;
+    return state;
+  }
+  static void PsConstants(const RegisterFile& regs, uint32_t first, float* out, uint32_t vectors) {
+    std::memcpy(out, &regs.values[XE_GPU_REG_SHADER_CONSTANT_256_X + first * 4], vectors * 16);
+  }
+  static bool ShadowBool(const RegisterFile& regs) {
+    uint32_t word;
+    std::memcpy(&word, &regs.values[XE_GPU_REG_SHADER_CONSTANT_BOOL_128_159], 4);
+    return word & 1;
+  }
+  bool OpenLights(Frame& f, DkCmdBuf cmd, const RegisterFile& regs, const DkShaderObj& vs, const DkShaderObj& ps) {
+    if (ps.ucode_data_hash() != kSunPs || vs.ucode_data_hash() != 0x72DB9F8BAA27C2B0ull) return false;
+    if (!one_light_pass_ || probe_state_ == kPLightPasses || LightTest() == 0) return false;
+    const auto b = regs.Get<reg::RB_BLENDCONTROL>();
+    float c[8];
+    PsConstants(regs, 254, c, 2);
+    PsConstants(regs, 230, light_view_, 1);
+    // The numbers lights.frag has as literals: 1 - depth, normal * 2 - 1.
+    if (!ShadowBool(regs) || c[0] != 1.0f || c[1] != 2.0f || c[2] != -1.0f || b.color_srcblend != xenos::BlendFactor::kOne ||
+        b.color_destblend != xenos::BlendFactor::kOne || b.color_comb_fcn != xenos::BlendOp::kAdd) {
+      LogOnce("sun", "the sun is not as lights.frag wants it: shadow %d, c254 %g %g %g %g: one pass for each light", ShadowBool(regs), c[0], c[1], c[2], c[3]);
+      return false;
+    }
+    const uint32_t off = f.data.Alloc(sizeof(LightBlock), DK_UNIFORM_BUF_ALIGNMENT);
+    if (off == UINT32_MAX) return false;
+    light_gloss_ = c[3], light_spec_ = c[4];
+    lights_ = reinterpret_cast<LightBlock*>(f.data.cpu + off);
+    std::memset(lights_->count, 0, sizeof(lights_->count));
+    lights_serial_ = frame_serial_, lights_n_ = 0, volume_left_out_ = false;
+    light_state_ = LightStateOf(regs);
+    const DkBufExtents buf{f.data.gpu + off, sizeof(LightBlock)};
+    dkCmdBufBindUniformBuffers(cmd, DkStage_Fragment, 3, &buf, 1);
+    return true;
+  }
+  Light TakeLight(const RegisterFile& regs, const DkShaderObj& vs, const DkShaderObj& ps) {
+    if (vs.ucode_data_hash() == 0xCB57E1F497BCB78Dull && !volume_left_out_ && lights_n_ < kMaxLights && lights_serial_ == frame_serial_) {
+      volume_left_out_ = true;
+      return Light::kTaken;
+    }
+    const bool spot = ps.ucode_data_hash() == kSpotPs, point = ps.ucode_data_hash() == kPointPs;
+    if (!volume_left_out_ || !(spot || point)) { CloseLights(); return Light::kDraw; }
+    volume_left_out_ = false;
+    float c[8], view[4];
+    PsConstants(regs, 254, c, 2);
+    PsConstants(regs, 230, view, 1);
+    const bool numbers = vs.ucode_data_hash() != (spot ? 0x9672CAF9DD5E4A0Cull : 0x72DB9F8BAA27C2B0ull) ? false
+                         : spot ? !ShadowBool(regs) && c[0] == 1.0f && c[1] == 2.0f && c[2] == -1.0f && c[3] == light_gloss_ && c[4] == light_spec_
+                              : c[1] == 1.0f && c[2] == 2.0f && c[3] == -1.0f && c[4] == light_gloss_ && c[0] == light_spec_;
+    const LightState state = LightStateOf(regs);
+    // Another serial: the frame with the block is on its way to the GPU already.
+    if (!numbers || lights_serial_ != frame_serial_ || state != light_state_ || view[0] != light_view_[0] || view[1] != light_view_[1]) {
+      uint32_t word = 0;
+      while (word < state.size() && state[word] == light_state_[word]) word++;
+      LogOnce("light", "a %s is not like the sun (state word %u, c254 %g %g %g %g, c255.x %g, the sun's %g %g): it keeps its own pass",
+              spot ? "spot" : "point", word, c[0], c[1], c[2], c[3], c[4], light_gloss_, light_spec_);
+      return Light::kNoVolume;
+    }
+    float light[16] = {};
+    PsConstants(regs, 0, light, spot ? 4 : 3);
+    if (point) light[10] = 0, light[11] = 1;  // no cone
+    std::memcpy(lights_->light[lights_n_++], light, sizeof(light));
+    lights_->count[0] = lights_n_ - (LightTest() == 2);
+    return Light::kTaken;
+  }
+  void CloseLights() {
+    if (lights_ && volume_left_out_) {
+      LogOnce("volume", "a light volume without a light behind it: one pass for each light from now on");
+      one_light_pass_ = false;
+    }
+    lights_ = nullptr;
+  }
+  // PC (TMNT_DK_AB=3), dumped frames in turn: 0 = one pass for each light, 1 = one for all, 2 = the control that must differ, the
+  // last light is missing.
+  static uint32_t LightTest() {
+#ifdef TMNT_DK_GL
+    static const char* env = std::getenv("TMNT_DK_AB");
+    if (env) return dkglAbState(uint32_t(std::atoi(env)));
+#endif
+    return 1;
+  }
+  LightBlock* lights_ = nullptr;  // the open pass; nullptr = none
+  LightState light_state_{};
+  float light_view_[4] = {}, light_gloss_ = 0, light_spec_ = 0;
+  uint32_t lights_n_ = 0, lights_serial_ = 0;
+  bool one_light_pass_ = true, volume_left_out_ = false;
   void ProbeCount(uint32_t slot, double ms) {
     if (slot != probe_slot_) {
       // A window is over. After a usual one: the state in front of it against the mean of its two neighbours.
@@ -3844,6 +3957,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
   }
 
   bool Resolve() {
+    CloseLights();
     const RegisterFile& regs = *register_file_;
     Frame& f = frames_[frame_];
     DkCmdBuf cmd = f.cmdbuf;
@@ -4064,6 +4178,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
   bool depth_fs_ = false;
   DkShader restore_fs_shader_{};  // depthrestore.frag (the XDK depth restore draw)
   bool restore_fs_ = false;
+  DkShader lights_fs_shader_{};  // lights.frag (OpenLights)
   bool present_target_ = false;
   bool no_variants_ = false;  // the file dk_no_variants: no pixel shader variants (IssueDrawImpl)
   bool res540_ = false;       // menu RESOLUTION 540P, read once at start (HostImage::scaled)

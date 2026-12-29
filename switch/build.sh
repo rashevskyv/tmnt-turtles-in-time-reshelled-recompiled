@@ -119,6 +119,7 @@ for s in vert frag; do
 done
 "$UAM" -s frag -o "$ROMFS/shaders/depthcopy.frag.dksh" "$SRC/src/gpu/shaders/depthcopy.frag"
 "$UAM" -s frag -o "$ROMFS/shaders/depthrestore.frag.dksh" "$SRC/src/gpu/shaders/depthrestore.frag"
+"$UAM" -s frag -o "$ROMFS/shaders/lights.frag.dksh" "$SRC/src/gpu/shaders/lights.frag"
 SHADER_DUMPS=${TMNT_SHADER_DUMPS:-$ROOT/shaders_trace}
 if [ -d "$SHADER_DUMPS" ]; then
     rm -rf "$BUILD/glsl"

@@ -1100,6 +1100,9 @@ void dkQueuePresentImage(DkQueue, DkSwapchain s, int slot) {
   }
 }
 
+// PC pictures of two or more renderer states in one run: dumped frame k is drawn in state k % n.
+uint32_t dkglAbState(uint32_t n) { return n ? (G.presents + 1 + G.dump_every / 2) / G.dump_every % n : 0; }
+
 void dkShaderInitialize(DkShader*, DkShaderMaker const*) {}  // DKSH is not used here: dkShaderInitializeGlsl
 
 uint32_t dkImageFormatGetFlags(DkImageFormat f) {

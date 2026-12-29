@@ -51,6 +51,7 @@ TWO_OPERAND_SCALAR = {'mulsc', 'addsc', 'subsc'}  # a constant and a register
 BOOL_VARIANTS = {
     '855F7FF8B200E28B': (0x40, 0x00, 0x48, 0x02),  # b129 (0x02) is the only kill: off in three of the four
     '50E37CF263DBED92': (0x00,),                   # no kill; b129 / b130 pick one of two paths
+    '07C59E422A824E7F': (0x01,),                   # its kill is under b129: off, the full-screen stencil mark tests early
 }
 REPLICATED = {'dp4', 'dp3', 'dp2add', 'max4', 'setp_eq_push', 'setp_ne_push', 'setp_gt_push', 'setp_ge_push',
               'kill_eq', 'kill_gt', 'kill_ge', 'kill_ne'}
