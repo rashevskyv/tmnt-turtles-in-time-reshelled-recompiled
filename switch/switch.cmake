@@ -154,13 +154,14 @@ endif()
 # them from TMNT_PGO_DIR. Both have one build folder: a .gcda is named after its object's full path. No value profiles
 # (memory), and code the run never met is compiled as without a profile. -fno-reorder-functions keeps the section names
 # that hot_functions.ld orders; the cold parts of a function still go to .text.unlikely.
+# -fprofile-correction: the threads count without a lock, so a few counts disagree; without it that is a compile error.
 set(TMNT_PGO "" CACHE STRING "Profile-guided optimisation of the game code: gen, use or nothing")
 set(TMNT_PGO_DIR "" CACHE PATH "TMNT_PGO=use: the folder with the .gcda files")
 if(TMNT_PGO STREQUAL "gen")
     set(_pgo -fprofile-generate=sdmc:/switch/tmnt/gcda -fno-profile-values -fprofile-update=single)
     target_link_options(tmnt PRIVATE -fprofile-generate -Wl,-u,__gcov_dump)
 elseif(TMNT_PGO STREQUAL "use")
-    set(_pgo -fprofile-use=${TMNT_PGO_DIR} -fprofile-partial-training -fno-profile-values -fno-reorder-functions -Wno-missing-profile)
+    set(_pgo -fprofile-use=${TMNT_PGO_DIR} -fprofile-correction -fprofile-partial-training -fno-profile-values -fno-reorder-functions -Wno-missing-profile)
 endif()
 if(TMNT_PGO)
     foreach(_t tmnt_recomp tmnt_turtles_in_time_reshelled_TMNT_r)
