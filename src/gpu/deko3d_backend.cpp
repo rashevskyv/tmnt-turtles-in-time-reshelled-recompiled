@@ -2322,12 +2322,13 @@ class Deko3dCommandProcessor : public CommandProcessor {
   enum class Light { kDraw, kTaken, kNoVolume };
   // What the lights must have in common with the sun: target, blending, stencil, viewport, the four textures, and in the vertex
   // shader the ray through a pixel (c6) and the position (c255).
-  using LightState = std::array<uint32_t, 3 + 2 + 3 + 1 + 8 + 8 + 24 + 8>;
+  using LightState = std::array<uint32_t, 3 + 2 + 3 + 1 + 8 + 3 + 3 + 24 + 8>;
   static LightState LightStateOf(const RegisterFile& regs) {
     static constexpr struct { uint32_t first, count; } kSpans[] = {
         {XE_GPU_REG_RB_SURFACE_INFO, 3}, {XE_GPU_REG_PA_SC_SCREEN_SCISSOR_TL, 2}, {XE_GPU_REG_PA_SC_WINDOW_OFFSET, 3}, {XE_GPU_REG_RB_COLOR_MASK, 1},
         {XE_GPU_REG_RB_STENCILREFMASK, 8},  // and the viewport
-        {XE_GPU_REG_RB_DEPTHCONTROL, 8}, {XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + 12 * 6, 24},
+        {XE_GPU_REG_RB_DEPTHCONTROL, 3}, {XE_GPU_REG_PA_CL_CLIP_CNTL, 3},  // not RB_HIZCONTROL between them: it differs, nothing here reads it
+        {XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + 12 * 6, 24},
         {XE_GPU_REG_SHADER_CONSTANT_000_X + 6 * 4, 4}, {XE_GPU_REG_SHADER_CONSTANT_000_X + 255 * 4, 4}};
     LightState state{};
     uint32_t n = 0;
@@ -2383,10 +2384,11 @@ class Deko3dCommandProcessor : public CommandProcessor {
     const LightState state = LightStateOf(regs);
     // Another serial: the frame with the block is on its way to the GPU already.
     if (!numbers || lights_serial_ != frame_serial_ || state != light_state_ || view[0] != light_view_[0] || view[1] != light_view_[1]) {
-      uint32_t word = 0;
-      while (word < state.size() && state[word] == light_state_[word]) word++;
-      LogOnce("light", "a %s is not like the sun (state word %u, c254 %g %g %g %g, c255.x %g, the sun's %g %g): it keeps its own pass",
-              spot ? "spot" : "point", word, c[0], c[1], c[2], c[3], c[4], light_gloss_, light_spec_);
+      char diff[120] = "";
+      for (uint32_t i = 0, n = 0; i < state.size() && n < sizeof(diff) - 24; i++)
+        if (state[i] != light_state_[i]) n += std::snprintf(diff + n, sizeof(diff) - n, " %u:%08X/%08X", i, state[i], light_state_[i]);
+      LogOnce("light", "a %s is not like the sun (state%s, c254 %g %g %g %g, c255.x %g, the sun's %g %g): it keeps its own pass",
+              spot ? "spot" : "point", diff, c[0], c[1], c[2], c[3], c[4], light_gloss_, light_spec_);
       return Light::kNoVolume;
     }
     float light[16] = {};
