@@ -814,6 +814,44 @@ void print_diagnostics(u64 period, unsigned frames) {
     }
 }
 
+// The picture stands still: where every thread is, once per standstill. Console 2026-12-29: the menu stopped for good, and
+// no line of the log told which thread held the game's sound lock. The numbers are ELF offsets (addr2line on tmnt.elf). x0 and
+// x1 name what a thread waits for: svcArbitrateLock(owner's handle, mutex), svcWaitProcessWideKeyAtomic(condition, mutex).
+void dump_threads(unsigned seconds) {
+    const u64 base = reinterpret_cast<u64>(&_start);
+    std::printf("[nx] no new picture for %u s after swap #%u; the threads:\n", seconds, rex_nx_swaps);
+    for (size_t i = 0; i < std::size(nx_threads); i++) {
+        mutexLock(&nx_threads_lock);
+        const NxThread t = nx_threads[i];
+        mutexUnlock(&nx_threads_lock);
+        if (t.thread == nullptr) continue;
+        Result rc = 0;
+        // The sampler may hold the thread at this moment: a few tries.
+        for (int n = 0; n < 5 && R_FAILED(rc = svcSetThreadActivity(t.handle, ThreadActivity_Paused)); n++) svcSleepThread(1'000'000);
+        if (R_FAILED(rc)) continue;  // it has ended
+        // Nothing may print or allocate here: the paused thread can hold those locks.
+        ThreadContext ctx{};
+        rc = svcGetThreadContext3(&ctx, t.handle);
+        u64 at[24]{};
+        const u64 stack = reinterpret_cast<u64>(t.thread->stack_mirror), end = stack + t.thread->stack_sz;
+        if (R_SUCCEEDED(rc) && ctx.sp >= stack && ctx.sp < end) {
+            u64 fp = ctx.fp;
+            for (size_t n = 0; n < std::size(at) && fp >= ctx.sp && fp + 16 <= end && (fp & 15) == 0; n++) {
+                const u64* frame = reinterpret_cast<const u64*>(fp);
+                at[n] = frame[1] - base;
+                if (frame[0] <= fp) break;
+                fp = frame[0];
+            }
+        }
+        svcSetThreadActivity(t.handle, ThreadActivity_Runnable);
+        std::printf("[nx] still: %s handle 0x%X rc 0x%X x0 0x%llX x1 0x%llX at +0x%llX +0x%llX <-", t.name, t.handle, rc,
+                    (unsigned long long)ctx.cpu_gprs[0].x, (unsigned long long)ctx.cpu_gprs[1].x,
+                    (unsigned long long)(ctx.pc.x - base), (unsigned long long)(ctx.lr - base));
+        for (size_t n = 0; n < std::size(at) && at[n]; n++) std::printf(" +0x%llX", (unsigned long long)at[n]);
+        std::printf("\n");
+    }
+}
+
 // The log is buffered and flushed twice a second; fsync commits it to the card (after a hang and
 // a hard reboot, a log that was only flushed ended in garbage). Every 2 s a line gives the time
 // and the memory, so a hang shows when it happened.
@@ -823,6 +861,13 @@ void log_flush_loop(void*) {
     for (unsigned tick = 1; log_flush_running; tick++) {
         svcSleepThread(500'000'000LL);
         if (sampler_running) write_stacks();
+        static unsigned seen = 0, still = 0, dumps = 0;
+        still = rex_nx_swaps == seen ? still + 1 : 0;
+        seen = rex_nx_swaps;
+        if ((seen != 0 && still == 10 && dumps < 3) || (tick == 20 && rex_nx_waitprof)) {  // 5 s; at most three times a run; with `prof` once to see that it works
+            dumps++;
+            dump_threads(still / 2);
+        }
         if (tick % 4 == 0) {
             u64 used = 0;
             svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);

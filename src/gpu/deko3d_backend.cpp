@@ -627,6 +627,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     light_tiles_ = access((debug_dir + "dk_no_tiles").c_str(), F_OK) != 0;
     Log("light passes: tiled cache %s (file dk_no_tiles)", light_tiles_ ? "on" : "off");
     one_light_pass_ = access((debug_dir + "dk_no_lights").c_str(), F_OK) != 0;
+    fold_ambient_ = access((debug_dir + "dk_no_ambient").c_str(), F_OK) != 0;
     probe_ = access((debug_dir + "dk_probe").c_str(), F_OK) == 0;
 #ifdef TMNT_DK_GL
     if (std::getenv("TMNT_DK_PROBE")) probe_ = true;
@@ -700,6 +701,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     if (!restore_fs_) Log("no depthrestore.frag.dksh: depth restore draws are skipped");
     one_light_pass_ = one_light_pass_ && LoadDksh(shader_dir_ + "lights.frag.dksh", lights_fs_shader_);
     Log("lights of the scene: %s (file dk_no_lights)", one_light_pass_ ? "one pass for all" : "one pass each");
+    Log("ambient light: %s (file dk_no_ambient)", one_light_pass_ && fold_ambient_ ? "in the sun's pass" : "its own passes");
     Log("deko3d backend up: shaders from %s (%s present shaders), %u MB images, %u MB data per frame",
         shader_dir_.c_str(), present_vs_ && present_fs_ ? "with" : "WITHOUT", kImagePoolBytes >> 20, kFrameDataBytes >> 20);
     BeginFrame();
@@ -852,7 +854,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
       frame_stencil_only_++;
       if (no_stencil_) return true;
     }
-    if (!vs->loaded || !ps->loaded) { missing_draws_++; frame_missing_++; return true; }
+    if (!vs->loaded || !ps->loaded) { missing_draws_++; frame_missing_++; ambient_.image = nullptr; return true; }
     const Light light = lights_ ? TakeLight(regs, *vs, *ps) : Light::kDraw;
     if (light == Light::kTaken) return true;
     DkPrimitive prim;
@@ -917,6 +919,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
     bool textures_ok = true;
     bool depth_alias = false;  // a depth resolve image fetched as a colour texture: the XDK depth restore
     uint32_t tb_index = 0;
+    DkResHandle cube = 0;  // the last cube map bound
+    HostImage* const ambient_image = ambient_.image;
     for (const auto& tb : ps->texture_bindings()) {
       auto fetch = regs.GetTextureFetch(tb.fetch_constant);
       const uint32_t* fw = reinterpret_cast<const uint32_t*>(&fetch);
@@ -938,6 +942,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
         if (slot == UINT32_MAX) { textures_ok = false; continue; }
         DkResHandle handle = dkMakeTextureHandle(slot, kCubeSampler);
         dkCmdBufBindTextures(cmd, DkStage_Fragment, tb.fetch_constant, &handle, 1);
+        cube = handle;
         texset_key = (texset_key ^ info.memory.base_address) * 0x100000001B3ull + tb.fetch_constant;
         if (tcount < 32) tnames[tcount++] = TexName{tb.fetch_constant, info.memory.base_address, tex->width, tex->height};
         continue;
@@ -951,6 +956,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
         }
         if (valid) {
           if (tex->gone) ReadOfGone(*tex, *ps);
+          Uses(tex);
           if (tex->depth_resolve && !IsDepthTexture(fetch.format)) depth_alias = true;
           if (c.split_candidate) ComposeAdjacentResolve(f, *tex);
           dkCmdBufBindTextures(cmd, DkStage_Fragment, tb.fetch_constant, &c.handle, 1);
@@ -972,6 +978,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
       HostImage* tex = TextureImage(f, info, fetch);
       if (!tex) { textures_ok = false; continue; }  // e.g. the staging ring is full this frame: draw next frame
       if (tex->gone) ReadOfGone(*tex, *ps);
+      Uses(tex);
       if (tex->depth_resolve && !IsDepthTexture(fetch.format)) depth_alias = true;
       // A depth resolve image holds host values (never guest bytes): the fetch's tiling, format and byte order
       // say nothing about it, so the two slices of the scene depth compose whatever the fetch declares.
@@ -1093,9 +1100,13 @@ class Deko3dCommandProcessor : public CommandProcessor {
         if (colors[i] && ((colors[i]->copy && colors[i]->copy_swap == swaps_) || !ReplacesColor(regs, i))) overwritten = false;
     } else if (overwritten) {
       overwritten = rects && index_count == 3 && !index_buffer_info && OverwritesTarget(regs, *vs, *ps, color_mask, dc, *color);
-      if (overwritten && TakeOver(f, regs, *vs, *ps, dc, color)) return true;
+      if (overwritten && TakeOver(f, regs, *vs, *ps, dc, color)) {
+        ambient_.image = ambient_image;  // not read: the image itself is the target again
+        return true;
+      }
     }
     if (!BindTargetSet(cmd, colors, depth, overwritten)) { skipped_++; return true; }
+    const bool ambient = AmbientDraw(regs, *vs, *ps, colors, color_mask, dc, cube);
     uint32_t target_w = color ? color->width : depth->width;
     uint32_t target_h = color ? color->height : depth->height;
 
@@ -1234,7 +1245,16 @@ class Deko3dCommandProcessor : public CommandProcessor {
     if (!depth_restore && (variant & 1))
       for (uint32_t k = 0; k < ps->bool_count; k++)
         if (value[4] == ps->bool_value[k] && ps->bool_loaded[k][variant >> 1]) { fs = &ps->bool_variant[k][variant >> 1]; bool_k = int(k); }
-    if (variant == 1 && OpenLights(f, cmd, regs, *vs, *ps)) fs = &lights_fs_shader_;
+    bool folded = false;  // the ambient light is in this draw
+    if (variant == 1 && OpenLights(f, cmd, regs, *vs, *ps)) {
+      fs = &lights_fs_shader_;
+      folded = FoldAmbient(cmd, regs, *vs, color);
+      if (folded) {
+        cs.blendEnableMask = 0;
+        dkCmdBufBindColorState(cmd, &cs);
+      }
+    }
+    if (ps->ucode_data_hash() == kSunPs) ambient_.image = nullptr;  // the sun's light is in it now
     // The pixel shader's bool constants (the words it reads, masked by its bitmap), the alpha test and the variant, once
     // per combination: what bool-constant variants of a shader have to cover.
     {
@@ -1401,7 +1421,12 @@ class Deko3dCommandProcessor : public CommandProcessor {
     phase(4);
 
     // Uniforms: the ALU constants and the system constants, per stage.
+    if (ambient) f.sys_uni = UINT32_MAX;
     if (!BindUniforms(f, vs, ps, vi, regs)) { skipped_++; return true; }
+    if (ambient) {  // this draw's own system constants: FoldAmbient's draw may change them
+      ambient_.sys[ambient_.draws++] = reinterpret_cast<SysConstants*>(f.data.cpu + f.sys_uni);
+      f.sys_uni = UINT32_MAX;
+    }
     // The bound textures' sizes for the pixel shaders that read them (xenos2glsl tex_size, TexSize at binding 2) in
     // place of textureSize, a TXQ each (renut 2.32). The values are the images' sizes in guest
     // pixels: what textureSize returns, except at 540P (HostImage::scaled), where textureSize is 3/4 of them.
@@ -1428,6 +1453,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
 
     // Only now: a draw skipped above leaves the contents where they are.
     if (overwritten) for (HostImage* c : colors) if (c) TakeBack(c, true);
+    if (folded) LeaveOutAmbient();
     dkCmdBufSetPrimitiveRestart(cmd, restart, restart_index);
     if (index_buffer_info) {
       dkCmdBufBindIdxBuffer(cmd, index_buffer_info->format == xenos::IndexFormat::kInt32 ? DkIdxFormat_Uint32 : DkIdxFormat_Uint16,
@@ -1805,11 +1831,11 @@ class Deko3dCommandProcessor : public CommandProcessor {
       const size_t sn = shown_ms_.size();
       const size_t le34 = std::upper_bound(shown_ms_.begin(), shown_ms_.end(), 34.0) - shown_ms_.begin();
       std::printf("[nx] dk time/s: guest %.1f fps, main thread %.1f ms, draws+resolves %.0f ms, acquire %.0f ms, fence wait %.0f ms, gpu %.0f ms/%u frames, over %u frames (%.0f ms window); "
-                  "draw phases ms: sync %.0f setup %.0f tex %.0f state %.0f vtx %.0f uni %.0f draw %.0f; uniform uploads vs %u ps %u sys %u; vertex data copied %u KB cached %u KB reused %u KB, frame data peak %u KB; texture bind hits %u; late writes %u; "
+                  "draw phases ms: sync %.0f setup %.0f tex %.0f state %.0f vtx %.0f uni %.0f draw %.0f; uniform uploads vs %u ps %u sys %u; vertex data copied %u KB cached %u KB reused %u KB, frame data peak %u KB; texture bind hits %u; late writes %u; ambient light in the sun's pass %u; "
                   "shown %zu: interval p50 %.1f p95 %.1f ms, %zu%% <= 34 ms\n",
                   guest_fps, rex_nx_main_busy_ms, t_draw_ms_, t_acquire_ms_, t_fence_ms_, t_gpu_ms_, gpu_frames_, hud_window_swaps_, elapsed * 1000.0, t_phase_ms_[0], t_phase_ms_[1],
                   t_phase_ms_[2], t_phase_ms_[3], t_phase_ms_[4], t_phase_ms_[5], t_phase_ms_[6], uni_uploads_[0], uni_uploads_[1],
-                  uni_uploads_[2], vtx_copied_bytes_ >> 10, vtx_cached_bytes_ >> 10, vtx_reused_bytes_ >> 10, data_peak_ >> 10, texbind_hits_, late_writes_, sn, sn ? shown_ms_[sn / 2] : 0.0, sn ? shown_ms_[sn * 95 / 100] : 0.0, sn ? le34 * 100 / sn : 0);
+                  uni_uploads_[2], vtx_copied_bytes_ >> 10, vtx_cached_bytes_ >> 10, vtx_reused_bytes_ >> 10, data_peak_ >> 10, texbind_hits_, late_writes_, ambient_folded_, sn, sn ? shown_ms_[sn / 2] : 0.0, sn ? shown_ms_[sn * 95 / 100] : 0.0, sn ? le34 * 100 / sn : 0);
       // Every 10th window: what the port holds. All of it is bounded: the pools are created once at their full size
       // (the owner saw eden.exe at 44 GB after a 0.80 run; a number here that grows without bound would be ours).
       if (mem_log_windows_++ % 10 == 0) {
@@ -1829,7 +1855,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
                     inst_skipped_, unsigned(rex_nx_kick_max), gpu_checkpoints_ ? " (dk_gpu_checkpoints is on)" : "");
       }
       shown_ms_.clear();
-      texbind_hits_ = late_writes_ = 0;
+      texbind_hits_ = late_writes_ = ambient_folded_ = 0;
       t_draw_ms_ = t_acquire_ms_ = t_fence_ms_ = t_gpu_ms_ = 0;
       gpu_frames_ = 0;
       for (double& t : t_phase_ms_) t = 0;
@@ -2318,7 +2344,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
   // Off: the file dk_no_lights.
   static constexpr uint64_t kSunPs = 0x6E31337F0388ED0Bull, kSpotPs = 0x679C6505A95966EFull, kPointPs = 0xA2A58CC8B2938BB8ull;
   static constexpr uint32_t kMaxLights = 16;  // lights.frag
-  struct LightBlock { uint32_t count[4]; float light[kMaxLights][16]; };
+  struct LightBlock { uint32_t count[4]; float light[kMaxLights][16], ambient[4], box[9][4]; };
   enum class Light { kDraw, kTaken, kNoVolume };
   // What the lights must have in common with the sun: target, blending, stencil, viewport, the four textures, and in the vertex
   // shader the ray through a pixel (c6) and the position (c255).
@@ -2361,6 +2387,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     light_gloss_ = c[3], light_spec_ = c[4];
     lights_ = reinterpret_cast<LightBlock*>(f.data.cpu + off);
     std::memset(lights_->count, 0, sizeof(lights_->count));
+    std::memset(lights_->ambient, 0, sizeof(lights_->ambient));
     lights_serial_ = frame_serial_, lights_n_ = 0, volume_left_out_ = false;
     light_state_ = LightStateOf(regs);
     const DkBufExtents buf{f.data.gpu + off, sizeof(LightBlock)};
@@ -2384,18 +2411,15 @@ class Deko3dCommandProcessor : public CommandProcessor {
     const LightState state = LightStateOf(regs);
     // Another serial: the frame with the block is on its way to the GPU already.
     if (!numbers || lights_serial_ != frame_serial_ || state != light_state_ || view[0] != light_view_[0] || view[1] != light_view_[1]) {
-      char diff[120] = "";
-      for (uint32_t i = 0, n = 0; i < state.size() && n < sizeof(diff) - 24; i++)
-        if (state[i] != light_state_[i]) n += std::snprintf(diff + n, sizeof(diff) - n, " %u:%08X/%08X", i, state[i], light_state_[i]);
       LogOnce("light", "a %s is not like the sun (state%s, c254 %g %g %g %g, c255.x %g, the sun's %g %g): it keeps its own pass",
-              spot ? "spot" : "point", diff, c[0], c[1], c[2], c[3], c[4], light_gloss_, light_spec_);
+              spot ? "spot" : "point", Differences(state, light_state_).c_str(), c[0], c[1], c[2], c[3], c[4], light_gloss_, light_spec_);
       return Light::kNoVolume;
     }
     float light[16] = {};
     PsConstants(regs, 0, light, spot ? 4 : 3);
     if (point) light[10] = 0, light[11] = 1;  // no cone
     std::memcpy(lights_->light[lights_n_++], light, sizeof(light));
-    lights_->count[0] = lights_n_ - (LightTest() == 2);
+    lights_->count[0] = lights_n_;
     return Light::kTaken;
   }
   void CloseLights() {
@@ -2405,8 +2429,139 @@ class Deko3dCommandProcessor : public CommandProcessor {
     }
     lights_ = nullptr;
   }
-  // PC (TMNT_DK_AB=3), dumped frames in turn: 0 = one pass for each light, 1 = one for all, 2 = the control that must differ, the
-  // last light is missing.
+
+  // The ambient light in the same pass. The game draws it before the shadow mask: a colour times the albedo (PS 6255201FC3BDEA69), and a
+  // cube map inside a box (PS B1581472F8E5082B) behind the box's stencil volume: 1.8 ms of a fight at 1600 MHz, over the four textures
+  // of the other lights. They are recorded as always, each with system constants of its own. When the sun comes and its target is
+  // still the image they drew, untouched, the sun's draw writes the sum of all without blending, and those constants, which the GPU
+  // reads after the submit, move the early draws off the screen (LeaveOutAmbient). In every other case they stay as they are.
+  // Outside the box its light is 0 by its own falloff. All these draws write bit 1 of the stencil only, and the game sets it
+  // everywhere after them (VS FE5044BC2A08B48E): `healed`; `filled` = nobody wrote it since. A skipped draw of any kind ends it.
+  // Off: the file dk_no_ambient.
+  static constexpr uint32_t kAmbientDraws = 3;  // the colour, the volume, the box
+  struct Ambient {
+    HostImage* image = nullptr;  // the target with the ambient light; nullptr = nothing to fold
+    uint32_t serial = 0, draws = 0, skipped = 0, n = 0;  // n: 0 or 1 box; every frame seen so far has one. With a second one all keep their passes
+    bool healed = false, filled = false;
+    float color[4] = {}, box[9][4] = {}, view[4] = {};
+    uint32_t quad[15] = {};
+    LightState state{}, box_state{};
+    DkResHandle cube = 0;
+    SysConstants* sys[kAmbientDraws] = {};
+  } ambient_;
+  // Somebody reads or writes an image outside of that order: the early draws must stay.
+  void Uses(const HostImage* image) { if (image == ambient_.image) ambient_.image = nullptr; }
+  // A resolve into one of the textures the ambient light read.
+  bool AmbientReads(uint32_t base) const {
+    if (!ambient_.image) return false;
+    for (uint32_t i = 0; i < 4; i++)
+      if ((ambient_.state[24 + i * 6] & 0xFFFFF000u) == base || (ambient_.n && (ambient_.box_state[24 + i * 6] & 0xFFFFF000u) == base)) return true;
+    return false;
+  }
+  // The guest's vertices of a screen pass: three corners of position xyz and texture uv.
+  bool SameQuad(const RegisterFile& regs, const DkShaderObj& vs, bool positions_only) const {
+    const auto& vb = vs.vertex_bindings()[0];
+    const auto fetch = regs.GetVertexFetch(vb.fetch_constant);
+    if (fetch.size < vb.stride_words * 3 || vb.stride_words < (positions_only ? 3 : 5) || regs.Get<reg::VGT_INDX_OFFSET>().indx_offset) return false;
+    const uint32_t* w = reinterpret_cast<const uint32_t*>(memory_->TranslatePhysical(fetch.address << 2));
+    for (uint32_t v = 0; v < 3; v++)
+      if (std::memcmp(w + v * vb.stride_words, ambient_.quad + v * 5, positions_only ? 12 : 20)) return false;
+    return true;
+  }
+  // The sun's state against an ambient draw's. `box`: all of it but the wrap mode and the mip filter of the depth texture (15), which has
+  // one level and is read at its texels' centres; else without the blending, the textures but the albedo (14), and c6.
+  static bool SameState(const LightState& a, const LightState& b, bool box) {
+    for (uint32_t i = 0; i < a.size(); i++)
+      if (box ? (a[i] ^ b[i]) & ~(i == 41 ? 0x7FC00u : i == 44 ? 0x1800000u : 0u)
+              : a[i] != b[i] && !(i == 18 || (i >= 23 && i < 35) || (i >= 41 && i < 51))) return false;
+    return true;
+  }
+  // True: the draw may be left out later, so it needs system constants of its own.
+  bool AmbientDraw(const RegisterFile& regs, const DkShaderObj& vs, const DkShaderObj& ps, HostImage* const colors[4], uint32_t color_mask,
+                   reg::RB_DEPTHCONTROL dc, DkResHandle cube) {
+    Ambient& a = ambient_;
+    const uint64_t v = vs.ucode_data_hash(), p = ps.ucode_data_hash();
+    const auto stencil = regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK);
+    if (v == 0x6C107434C03AFD60ull && p == 0x6255201FC3BDEA69ull) {
+      a.image = nullptr;
+      const auto& vb = vs.vertex_bindings()[0];
+      const auto fetch = regs.GetVertexFetch(vb.fetch_constant);
+      if (!one_light_pass_ || !fold_ambient_ || no_stencil_ || !colors[0] || !ReplacesColor(regs, 0) || !dc.stencil_enable || stencil.stencilwritemask != 2 || vb.stride_words != 5 || fetch.size < 15)
+        return false;
+      std::memcpy(a.quad, memory_->TranslatePhysical(fetch.address << 2), sizeof(a.quad));
+      a.image = colors[0], a.serial = frame_serial_, a.draws = a.n = 0, a.skipped = skipped_, a.healed = a.filled = false;
+      a.state = LightStateOf(regs);
+      PsConstants(regs, 0, a.color, 1);
+      return true;
+    }
+    if (!a.image || p == kSunPs) return false;
+    if (a.serial != frame_serial_) { a.image = nullptr; return false; }
+    if (v == 0xFE5044BC2A08B48Eull && !color_mask && dc.stencil_enable && dc.stencilfunc == xenos::CompareFunction::kAlways &&
+        dc.stencilzpass == xenos::StencilOp::kReplace && !dc.z_enable && (stencil.stencilwritemask & 2)) {
+      const LightState now = LightStateOf(regs);
+      bool same = SameQuad(regs, vs, true);
+      for (uint32_t i : {0, 2, 3, 4, 5, 6, 7, 11, 12, 13, 14}) same = same && now[i] == a.state[i];  // not the depth range: no depth test
+      a.healed = a.healed || same;
+      a.filled = (a.filled || same) && (stencil.stencilref & 2);
+      return false;
+    }
+    const bool volume = v == 0xCB57E1F497BCB78Dull && !color_mask && !dc.z_write_enable, box = v == 0x72DB9F8BAA27C2B0ull && p == 0xB1581472F8E5082Bull;
+    if (!a.n && a.draws < kAmbientDraws && stencil.stencilwritemask == 2 && (volume || box)) {
+      a.healed = a.filled = false;
+      if (volume) return true;
+      float c[2][4], view[4];
+      PsConstants(regs, 254, c[0], 2);
+      PsConstants(regs, 230, view, 1);
+      if (colors[0] == a.image && cube && c[0][0] == 1.0f && c[0][1] == -1.0f && c[1][3] == 2.0f && SameQuad(regs, vs, false)) {
+        std::memcpy(a.box[8], c[1], 16);
+        PsConstants(regs, 0, a.box[0], 3);
+        PsConstants(regs, 4, a.box[3], 5);
+        std::memcpy(a.view, view, sizeof(view));
+        a.box_state = LightStateOf(regs);
+        a.cube = cube, a.n = 1;
+        return true;
+      }
+      LogOnce("ambient box", "the box of the ambient light is not as lights.frag wants it: target %d, cube %d, c254 %g %g, c255.w %g, quad %d",
+              colors[0] == a.image, cube != 0, c[0][0], c[0][1], c[1][3], SameQuad(regs, vs, false));
+    }
+    // Another draw: over the picture, or with a stencil test while the stencil is not healed.
+    if (dc.stencil_enable && !a.healed) a.image = nullptr;
+    if (dc.stencil_enable && (stencil.stencilwritemask & 2)) a.filled = false;
+    for (uint32_t i = 0; i < 4; i++) if (colors[i]) Uses(colors[i]);
+    if (!a.image) LogOnce("ambient end", "the ambient light keeps its own passes: after %u box VS %016llX PS %016llX draws over it", a.n,
+                          static_cast<unsigned long long>(v), static_cast<unsigned long long>(p));
+    return false;
+  }
+  // The sun's draw, after OpenLights: does it take the ambient light as well?
+  bool FoldAmbient(DkCmdBuf cmd, const RegisterFile& regs, const DkShaderObj& vs, const HostImage* color) {
+    Ambient& a = ambient_;
+    if (!a.image || LightTest() == 2) return false;
+    const bool frame = a.image == color && a.serial == frame_serial_ && a.skipped == skipped_, stencil = a.healed && a.filled,
+               quad = SameQuad(regs, vs, false), state = SameState(a.state, light_state_, false),
+               box = !a.n || (SameState(a.box_state, light_state_, true) && a.view[0] == light_view_[0] && a.view[1] == light_view_[1]);
+    a.image = nullptr;
+    if (!frame || !stencil || !quad || !state || !box) {
+      LogOnce("ambient not", "the ambient light keeps its own passes: target %d, stencil %d, quad %d, state %d%s, box %d%s", frame, stencil, quad,
+              state, Differences(a.state, light_state_).c_str(), box, a.n ? Differences(a.box_state, light_state_).c_str() : " none");
+      return false;
+    }
+    LogOnce(("ambient" + std::to_string(a.n)).c_str(), "ambient light and %u box: in the sun's pass", a.n);
+    ambient_folded_++;
+    std::memcpy(lights_->ambient, a.color, sizeof(a.color));
+    if (a.n) {
+      std::memcpy(lights_->box, a.box, sizeof(a.box));
+      lights_->count[1] = LightTest() != 3 ? a.n : 0;
+      dkCmdBufBindTextures(cmd, DkStage_Fragment, 1, &a.cube, 1);
+    }
+    return true;
+  }
+  void LeaveOutAmbient() {
+    for (uint32_t i = 0; i < ambient_.draws; i++)
+      for (uint32_t k = 0; k < 4; k++) ambient_.sys[i]->ndc_scale[k] = 0, ambient_.sys[i]->ndc_offset[k] = 4;  // x = y = 4 w: clipped
+  }
+
+  // PC (TMNT_DK_AB=4), dumped frames in turn: 0 = one pass for each light, 1 = one for all, 2 = one for all but the ambient light, 3 = the
+  // control that must differ: the box is missing.
   static uint32_t LightTest() {
 #ifdef TMNT_DK_GL
     static const char* env = std::getenv("TMNT_DK_AB");
@@ -2416,9 +2571,16 @@ class Deko3dCommandProcessor : public CommandProcessor {
   }
   LightBlock* lights_ = nullptr;  // the open pass; nullptr = none
   LightState light_state_{};
+  static std::string Differences(const LightState& a, const LightState& b) {
+    std::string out;
+    char word[32];
+    for (uint32_t i = 0; i < a.size(); i++)
+      if (a[i] != b[i]) std::snprintf(word, sizeof(word), " %u:%08X/%08X", i, a[i], b[i]), out += word;
+    return out;
+  }
   float light_view_[4] = {}, light_gloss_ = 0, light_spec_ = 0;
   uint32_t lights_n_ = 0, lights_serial_ = 0;
-  bool one_light_pass_ = true, volume_left_out_ = false;
+  bool one_light_pass_ = true, fold_ambient_ = true, volume_left_out_ = false;
   void ProbeCount(uint32_t slot, double ms) {
     if (slot != probe_slot_) {
       // A window is over. After a usual one: the state in front of it against the mean of its two neighbours.
@@ -2574,6 +2736,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
   std::vector<HostImage*> free_images_;
   void RecycleImage(HostImage* img) {
     if (!img || img->is_depth) return;
+    Uses(img);
     if (img->target) TakeBack(img->target, false);
     if (img->copy) TakeBack(img, true);  // only the link
     DropLive(img);
@@ -2718,6 +2881,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
   }
 
   void CopyImage(Frame& f, const HostImage& from, HostImage& to, uint32_t w, uint32_t h) {
+    Uses(&from), Uses(&to);
     DkImageView sv, dv;
     dkImageViewDefaults(&sv, &from.image);
     dkImageViewDefaults(&dv, &to.image);
@@ -2962,6 +3126,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
   }
 
   void BindTargets(DkCmdBuf cmd, HostImage* color, HostImage* depth, bool overwritten = false) {
+    Uses(color);
     HostImage* colors[4] = {color, nullptr, nullptr, nullptr};
     BindTargetSet(cmd, colors, depth, overwritten);
     if (overwritten && color) TakeBack(color, true);
@@ -3038,6 +3203,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     auto it = guest_images_.find(uint32_t(child_base));
     if (it == guest_images_.end()) return;
     HostImage& child = *it->second;
+    Uses(&child);
     if (!child.from_resolve || child.resolve_frame != swaps_ || child.resolve_pitch != parent.resolve_pitch ||
         child.resolve_height != parent.height - parent.resolve_height || child.width != parent.width ||
         child.height < child.resolve_height || child.scaled != parent.scaled || child.format != parent.format ||
@@ -3965,6 +4131,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     DkCmdBuf cmd = f.cmdbuf;
     draw_util::ResolveInfo info;
     if (!draw_util::GetResolveInfo(regs, *memory_, 1, 1, false, false, info)) { LogOnce("resolve", "GetResolveInfo failed"); return true; }
+    if (AmbientReads(info.copy_dest_base)) ambient_.image = nullptr;
     if (info.IsCopyingDepth()) {
       ResolveDepth(f, info);
       return true;
@@ -4039,6 +4206,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
     if (w && h) {
       if (!done) {
         DkImageView sv, dv;
+        Uses(src->copy ? src->copy : src);
         dkImageViewDefaults(&sv, &(src->copy ? src->copy : src)->image);
         dkImageViewDefaults(&dv, &dst->image);
         const DkImageRect sr = src->PxRect(x, y, w, h), dr = dst->PxRect(dx, dy, w, h);  // multiples of 8: the same size in both
@@ -4324,6 +4492,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
   struct Uploaded { uint32_t base, bytes, serial; };  // by value: a recycled image may change hands within the frame
   std::vector<Uploaded> frame_uploaded_;  // uploads of this frame (cleared at the swap)
   uint32_t late_writes_ = 0;               // per second: uploaded textures written again before their frame's swap
+  uint32_t ambient_folded_ = 0;             // per second: frames with the ambient light in the sun's pass
 };
 
 class Deko3dGraphicsSystem : public GraphicsSystem {
