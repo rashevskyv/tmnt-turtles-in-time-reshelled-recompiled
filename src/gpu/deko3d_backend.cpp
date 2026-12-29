@@ -1453,6 +1453,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
 
     // Only now: a draw skipped above leaves the contents where they are.
     if (overwritten) for (HostImage* c : colors) if (c) TakeBack(c, true);
+    if (fs == &lights_fs_shader_) lights_drawn_ = true;
     if (folded) LeaveOutAmbient();
     dkCmdBufSetPrimitiveRestart(cmd, restart, restart_index);
     if (index_buffer_info) {
@@ -2388,13 +2389,14 @@ class Deko3dCommandProcessor : public CommandProcessor {
     lights_ = reinterpret_cast<LightBlock*>(f.data.cpu + off);
     std::memset(lights_->count, 0, sizeof(lights_->count));
     std::memset(lights_->ambient, 0, sizeof(lights_->ambient));
-    lights_serial_ = frame_serial_, lights_n_ = 0, volume_left_out_ = false;
+    lights_serial_ = frame_serial_, lights_n_ = 0, volume_left_out_ = lights_drawn_ = false;
     light_state_ = LightStateOf(regs);
     const DkBufExtents buf{f.data.gpu + off, sizeof(LightBlock)};
     dkCmdBufBindUniformBuffers(cmd, DkStage_Fragment, 3, &buf, 1);
     return true;
   }
   Light TakeLight(const RegisterFile& regs, const DkShaderObj& vs, const DkShaderObj& ps) {
+    if (!lights_drawn_) { lights_ = nullptr; return Light::kDraw; }  // the sun was skipped: nobody reads the block
     if (vs.ucode_data_hash() == 0xCB57E1F497BCB78Dull && !volume_left_out_ && lights_n_ < kMaxLights && lights_serial_ == frame_serial_) {
       volume_left_out_ = true;
       return Light::kTaken;
@@ -2580,7 +2582,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
   }
   float light_view_[4] = {}, light_gloss_ = 0, light_spec_ = 0;
   uint32_t lights_n_ = 0, lights_serial_ = 0;
-  bool one_light_pass_ = true, fold_ambient_ = true, volume_left_out_ = false;
+  bool one_light_pass_ = true, fold_ambient_ = true, volume_left_out_ = false, lights_drawn_ = false;
   void ProbeCount(uint32_t slot, double ms) {
     if (slot != probe_slot_) {
       // A window is over. After a usual one: the state in front of it against the mean of its two neighbours.
@@ -4002,6 +4004,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
       // The stencil as the guest clear draw writes it (replace with its reference); a clear with the stencil off keeps
       // the stencil (the mask a later draw tests).
       if (depth_img) dkCmdBufClearDepthStencil(cmd, true, z, stencil_mask, stencil_ref), depth_img->saved = nullptr;
+      if (depth_img && (stencil_mask & 2) && EdramBase(depth_info) == (ambient_.state[2] & 0xFFF)) ambient_.filled = false;  // state[2]: RB_DEPTH_INFO
       Checkpoint(f, "clear EDRAM color=%u depth=%u rect %u,%u %ux%u", EdramBase(color_info), EdramBase(depth_info), sc.x, sc.y, sc.width, sc.height);
       {
         char key[96];
