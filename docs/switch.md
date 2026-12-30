@@ -39,7 +39,7 @@ The game hooks of the PC build are in, except online play: the FIRE menu has no 
 ### Frame rate and speed
 
 The game measures real time, so it runs at its normal speed at any frame rate. **30** shows one frame per 33.3 ms and holds it.
-**60** shows every frame the console can make: menus and calm scenes run at 60, fights at about 50.
+**60** shows every frame the console can make. Build 0.177 held 60 in our test of the first level; heavier scenes can drop below.
 The counter shows the fps, the share of the mode's frame rate that is reached, and the CPU and GPU times.
 The log has the same as `[speed]` (per 300 level frames) and `[nx] dk time/s` lines.
 
