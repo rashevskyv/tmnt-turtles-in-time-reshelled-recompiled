@@ -99,6 +99,7 @@ struct AluPart {
 struct Attr {
   int slot = 0, offset = 0, location = 0;
   string format;
+  bool instance = false;  // instanced shaders: fetched by index / N
 };
 struct Block {
   int index = 0;
@@ -117,7 +118,7 @@ struct Translator {
   const bool instanced;
 
   bool computed_index = false;
-  std::map<int, string> stream_class;
+  bool cur_instance = false;  // instanced: the last full fetch indexes by index / N (else index mod N)
   std::map<std::pair<int, char>, string> last_op;
   Strings body;
   std::vector<Attr> attrs;
@@ -255,8 +256,9 @@ struct Translator {
       stride_words = std::stoi(Get(kv, "Stride", "0"));
       if (instanced) {
         const string cls = index_op == "mad" ? "vertex" : index_op == "mul" ? "instance" : "";
-        if (cls.empty() || stream_class.try_emplace(slot, cls).first->second != cls)
-          Err("instancing fetch index: not index mod N (mad) or index / N (mul), or the stream has both", rest);
+        if (cls.empty()) Err("instancing fetch index: not index mod N (mad) or index / N (mul)", rest);
+        // One stream may be read both ways (4AC026289ADA3D1C): the class belongs to the attribute.
+        cur_instance = cls == "instance";
       }
     }
     bool constants_only = true;
@@ -265,7 +267,7 @@ struct Translator {
       Emit(WriteMasked(r, "vec4(0.0)"));
       return;
     }
-    attrs.push_back({cur_slot, std::stoi(Get(kv, "Offset", "0")), 0, Get(kv, "DataFormat", "FMT_UNDEFINED")});
+    attrs.push_back({cur_slot, std::stoi(Get(kv, "Offset", "0")), 0, Get(kv, "DataFormat", "FMT_UNDEFINED"), cur_instance});
     Emit(WriteMasked(r, "in_" + N(attrs.size() - 1)));
   }
 
@@ -853,11 +855,16 @@ XenosGlsl Translate(const string& text, bool vertex, const string& name, bool in
       bias.insert({std::stoi((*it)[1]), (*it)[2]});
     std::string slots;
     std::set<int> instance;
-    for (const auto& [slot, cls] : t.stream_class)
-      if (cls == "instance") instance.insert(slot);
+    for (const Attr& a : t.attrs)
+      if (a.instance) instance.insert(a.slot);
     for (int s : instance) slots += (slots.empty() ? "" : " ") + N(95 - s);
     if (out.glsl.find("trunc(c[19].x") == string::npos || bias.size() != 1 || instance.empty())
       throw std::runtime_error("instancing shader without the c19.x divisor, one index bias or an instance stream");
+    // 96 + location: an attribute of a per-instance stream that is read per vertex after all.
+    std::set<int> per_vertex;
+    for (const Attr& a : t.attrs)
+      if (!a.instance && instance.count(a.slot)) per_vertex.insert(a.location);
+    for (int l : per_vertex) slots += " " + N(96 + l);
     out.inst = F("{} {} {}\n", {N(bias.begin()->first), N(string("xyzw").find(bias.begin()->second)), slots});
   }
   return out;

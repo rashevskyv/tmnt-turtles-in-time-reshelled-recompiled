@@ -70,7 +70,7 @@ class Translator:
         # frame died with a GPU page fault in a run of these draws (console-logs4, 2026-11-12).
         self.instanced = instanced
         self.computed_index = False
-        self.stream_class = {}   # instanced: fetch slot -> 'vertex' (index mod N) or 'instance' (index / N)
+        self.cur_instance = False  # instanced: the last vfetch_full indexes by index / N (else index mod N)
         self.last_op = {}        # (register, component) -> the op that wrote it last
         self.lines = text.splitlines()
         self.body = []        # GLSL statements of the current block
@@ -230,9 +230,12 @@ class Translator:
                 # The index is `mad(-trunc(q), N, x)` (the vertex inside the mesh) or `mul(x + bias, 1 / N)` = q (the
                 # instance). Anything else is a formula the backend does not resolve: stop, do not ship it.
                 cls = {'mad': 'vertex', 'mul': 'instance'}.get(index_op)
-                if cls is None or self.stream_class.setdefault(slot, cls) != cls:
-                    self.err('instancing fetch index written by %r: not index mod N (mad) or index / N (mul), '
-                             'or the stream has both' % index_op, rest)
+                if cls is None:
+                    self.err('instancing fetch index written by %r: not index mod N (mad) or index / N (mul)' % index_op,
+                             rest)
+                # One stream may be read both ways (4AC026289ADA3D1C): the class belongs to the attribute, and the
+                # vfetch_mini after this one inherit it.
+                self.cur_instance = cls == 'instance'
         if all(ch in (None, '0', '1') for ch in comps):
             # Only constants (vfetch_full r1.0001): the SDK lists no attribute for it, so none here either, or
             # every later in_a would sit one location after the data the backend binds (TMNT 0.48: the
@@ -242,6 +245,7 @@ class Translator:
         attr = {
             'index': len(self.attrs),
             'slot': self.cur_slot,
+            'instance': self.cur_instance,
             'offset_words': int(kv.get('Offset', '0')),
             'format': kv.get('DataFormat', 'FMT_UNDEFINED'),
             'stride_words': self.stride_words,
@@ -823,7 +827,10 @@ class Translator:
             'interpolators': interps, 'inputs': sorted(self.reads_before_write) if self.stage == 'frag' else [],
             'colors': colors, 'has_jump': self.has_jump, 'uses_bools': self.uses_bools, 'kill': self.has_kill,
             'instanced': self.instanced, 'tex_sizes': sorted(self.tex_sizes),
-            'instance_slots': sorted(s for s, c in self.stream_class.items() if c == 'instance'),
+            'instance_slots': sorted({a['slot'] for a in self.attrs if a['instance']}),
+            # Attributes of those streams that are read per vertex after all: their shader locations.
+            'instance_vertex_locations': sorted(a.get('location', 0) for a in self.attrs if not a['instance']
+                                                and any(b['instance'] and b['slot'] == a['slot'] for b in self.attrs)),
         }
         return '\n'.join(out) + '\n', meta
 
@@ -1015,9 +1022,11 @@ def main():
                         print('FAIL %s: %s' % (os.path.basename(vdst), msg))
             if meta.get('instanced'):
                 # For the backend (staged next to the DKSH): the bias constant and its component, then the fetch
-                # constants (95 - slot, as the SDK numbers them) of the per-instance streams.
+                # constants (95 - slot, as the SDK numbers them) of the per-instance streams, then
+                # 96 + location for each attribute of those streams that is read per vertex.
                 open(dst.replace('.glsl', '.inst'), 'w', newline='\n').write('%d %d %s\n' % (
-                    *meta['instance_bias'], ' '.join(str(95 - s) for s in meta['instance_slots'])))
+                    *meta['instance_bias'], ' '.join([str(95 - s) for s in meta['instance_slots']]
+                                                     + [str(96 + l) for l in meta['instance_vertex_locations']])))
             if meta['tex_sizes']:
                 # For the backend (staged next to the DKSH): this pixel shader reads the TexSize buffer; its slots.
                 open(dst.replace('.glsl', '.tsize'), 'w', newline='\n').write(' '.join(map(str, meta['tex_sizes'])) + '\n')

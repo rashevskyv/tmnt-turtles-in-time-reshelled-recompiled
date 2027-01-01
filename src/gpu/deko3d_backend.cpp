@@ -276,6 +276,7 @@ class DkShaderObj : public Shader {
   bool instanced = false;
   uint32_t inst_bias = 0;       // the index bias: float constant register (constant * 4 + component)
   uint64_t inst_fetch[2] = {};  // bit per fetch constant: a per-instance stream
+  uint64_t inst_vertex_locs = 0;  // bit per location: read per vertex from such a stream
   uint32_t inst_logs = 0;       // "instanced draw" lines printed for this shader
   uint32_t uni_bytes = 0;    // the float constants up to the highest one the shader reads, in 256-byte steps (UniformBytes)
 };
@@ -763,7 +764,11 @@ class Deko3dCommandProcessor : public CommandProcessor {
       if (FILE* fp = std::fopen(name, "r")) {
         unsigned constant = 0, component = 0, fetch = 0, streams = 0;
         if (std::fscanf(fp, "%u %u", &constant, &component) == 2 && constant < 256 && component < 4) {
-          while (std::fscanf(fp, "%u", &fetch) == 1 && fetch < 96) { shader->inst_fetch[fetch / 64] |= 1ull << (fetch % 64); streams++; }
+          while (std::fscanf(fp, "%u", &fetch) == 1 && fetch < 96 + 64) {
+            if (fetch >= 96) { shader->inst_vertex_locs |= 1ull << (fetch - 96); continue; }
+            shader->inst_fetch[fetch / 64] |= 1ull << (fetch % 64);
+            streams++;
+          }
         }
         std::fclose(fp);
         shader->instanced = streams != 0;
@@ -1433,12 +1438,21 @@ class Deko3dCommandProcessor : public CommandProcessor {
         LogOnce("vbsize", "vertex data size overflow: %u vertices x %u bytes", stream_vertices, stride);
         skipped_++; return true;
       }
-      const bool per_instance = vs->instanced && vb.fetch_constant < 96 &&
-                                (vs->inst_fetch[vb.fetch_constant / 64] >> (vb.fetch_constant % 64) & 1);
+      const bool instance_stream = vs->instanced && vb.fetch_constant < 96 &&
+                                   (vs->inst_fetch[vb.fetch_constant / 64] >> (vb.fetch_constant % 64) & 1);
+      // A per-instance stream whose attributes are partly read per vertex is bound twice: part 0 the instance's one
+      // record, part 1 the records from mesh_first. The attributes keep their places (their shader locations).
+      const uint32_t first_loc = attrib_count;
+      bool mixed = false;
+      for (size_t i = 0; instance_stream && i < vb.attributes.size() && first_loc + i < 64; ++i)
+        mixed |= vs->inst_vertex_locs >> (first_loc + i) & 1;
+      for (int part = 0; part < (mixed ? 2 : 1); ++part) {
+      if (buffer_count >= DK_MAX_VERTEX_BUFFERS) break;
+      const bool per_instance = instance_stream && part == 0;
       uint32_t bytes = (per_instance ? 1 : stream_vertices) * stride;
       const uint32_t skip = uint32_t(std::min<uint64_t>(uint64_t(per_instance ? instance : first_vertex) * stride, uint64_t(fetch.size) * 4));
       uint32_t avail = fetch.size * 4 - skip;
-      if (vs->instanced && stride && bytes > avail) {
+      if (vs->instanced && stride && bytes > avail && !(mixed && part && avail)) {
         // The resolved records must exist: a short stream here means the instance or the mesh was resolved wrongly.
         LogOnce("instshort", "instanced draw VS %016llX skipped: fetch constant %u (%s) holds %u bytes, the draw needs %u from record %u x %u",
                 (unsigned long long)vs->ucode_data_hash(), vb.fetch_constant, per_instance ? "instance" : "mesh", fetch.size * 4,
@@ -1486,8 +1500,10 @@ class Deko3dCommandProcessor : public CommandProcessor {
       }
       dkCmdBufBindVtxBuffer(cmd, buffer_count, copy->gpu, bytes);
       buffers[buffer_count] = DkVtxBufferState{per_instance ? 0 : stride, 0};  // stride 0: every vertex reads the one record
+      uint32_t loc = first_loc;
       for (const auto& a : vb.attributes) {
-        if (attrib_count >= DK_MAX_VERTEX_ATTRIBS) break;
+        if (loc >= DK_MAX_VERTEX_ATTRIBS) break;
+        if (mixed && bool(vs->inst_vertex_locs >> loc & 1) != (part == 1)) { loc++; continue; }
         DkVtxAttribSize size;
         DkVtxAttribType type;
         if (!VertexAttribOf(a.fetch_instr.attributes, size, type)) {
@@ -1502,9 +1518,11 @@ class Deko3dCommandProcessor : public CommandProcessor {
         st.size = size;
         st.type = type;
         st.isBgra = 0;
-        attribs[attrib_count++] = st;
+        attribs[loc++] = st;
       }
+      attrib_count = std::max(attrib_count, loc);
       buffer_count++;
+      }
     }
     if (copied_bytes > (1u << 20) && big_copy_logs_ < 12) {
       big_copy_logs_++;
