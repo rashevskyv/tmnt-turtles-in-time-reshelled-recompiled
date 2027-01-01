@@ -47,7 +47,8 @@ set(REXGLUE_HOST_TARGET tmnt)
 # the deko3d renderer (selected by the file sdmc:/switch/tmnt/deko3d).
 set(REXGPU_XENOS_EXTRA_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/trace_backend.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/deko3d_backend.cpp")
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/deko3d_backend.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/xenos2glsl.cpp")
 # TMNT_r.xex (manifest [[modules]]) is linked into the executable: Horizon has no dlopen
 # (switch/sdk-edits.py "Guest DLL modules"). Its base 0x87500000 is above the main image's function table:
 # tools/dlc_modules.py gives it a packed table slot (generated/rex_dll_tables.h).
@@ -60,6 +61,18 @@ if(NOT _tmnt_tables_rc EQUAL 0)
 endif()
 
 include(generated/rexglue.cmake)
+# uam (the deko3d shader compiler): the renderer builds the shaders the NRO does not have.
+add_subdirectory(third_party/uam EXCLUDE_FROM_ALL)
+# uam's Mesa and NVK's Mesa (libvulkan.a) have 114 global names in common: uam becomes one object that shows only
+# its API (namespace uam), so neither can call the other's code.
+add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/uam_one.o"
+    COMMAND ${CMAKE_LINKER} -r --force-group-allocation --whole-archive $<TARGET_FILE:uamlib> -o "${CMAKE_BINARY_DIR}/uam_one.o"
+    COMMAND ${CMAKE_OBJCOPY} -w "--keep-global-symbol=_ZN3uam*" "${CMAKE_BINARY_DIR}/uam_one.o"
+    DEPENDS uamlib VERBATIM)
+add_custom_target(uam_one DEPENDS "${CMAKE_BINARY_DIR}/uam_one.o")
+add_dependencies(rexgpu-xenos uam_one)
+target_include_directories(rexgpu-xenos PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/uam")
+target_link_libraries(rexgpu-xenos PRIVATE "${CMAKE_BINARY_DIR}/uam_one.o")
 
 # The game hooks of the PC build (CMakeLists.txt), without the launcher and online play: the FIRE menu without
 # Xbox Live entries, the Live stat fixes, the languages (pt-BR text and font), the saved title music level.

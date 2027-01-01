@@ -100,7 +100,7 @@ python3 "$SRC/tools/game_icon.py" "$SRC/game/extracted" "$ICON" || rm -f "$ICON"
 # from the trace backend's --dump_shaders directory ($TMNT_SHADER_DUMPS) through tools/xenos2glsl.py + uam.
 # The shader compiler: renut's patched uam 1.1.0 (TMNT_UAM_SRC, built once into $ROOT/uam-build), 6 % fewer
 # pixel shader instructions than devkitPro's uam on the game's shaders. TMNT_UAM=/opt/devkitpro/tools/bin/uam: the stock one.
-UAM_SRC=${TMNT_UAM_SRC:-/mnt/d/git/dev/renut-ref/renut_nx_ultimate_base/app/thirdparty/uam}
+UAM_SRC=${TMNT_UAM_SRC:-$SRC/third_party/uam}  # the same sources the game links (BuildShader)
 if [ -z "${TMNT_UAM:-}" ]; then
     if [ ! -x "$ROOT/uam-build/uam" ]; then
         cmake -S "$UAM_SRC" -B "$ROOT/uam-build" -G Ninja -DCMAKE_BUILD_TYPE=Release > "$ROOT/uam-build.log" 2>&1 &&

@@ -56,6 +56,10 @@
 
 #include "instancing.h"
 #include "ucode_hash.h"
+#include "xenos2glsl.h"
+#ifndef TMNT_DK_GL
+#include "uam_api.h"  // third_party/uam: the deko3d shader compiler
+#endif
 #include "untile_fast.h"
 
 extern "C" volatile unsigned rex_nx_swaps;     // switch_nx.cpp: the busy/frame line divides by it
@@ -629,6 +633,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
     one_light_pass_ = access((debug_dir + "dk_no_lights").c_str(), F_OK) != 0;
     fold_ambient_ = access((debug_dir + "dk_no_ambient").c_str(), F_OK) != 0;
     probe_ = access((debug_dir + "dk_probe").c_str(), F_OK) == 0;
+    build_all_ = access((debug_dir + "dk_build_all").c_str(), F_OK) == 0;  // a test of BuildShader
+    if (build_all_) Log("dk_build_all: the game's shaders are built here, not taken from the NRO");
 #ifdef TMNT_DK_GL
     if (std::getenv("TMNT_DK_PROBE")) probe_ = true;
 #endif
@@ -647,6 +653,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
     if (const char* prefix = std::getenv("TMNT_DK_TRAIL")) { trail_ = true; debug_dir_ = prefix; }
 #endif
     missing_dir_ = shader_dir_ + "missing/";
+    card_dir_ = shader_dir_;
+    cache_dir_ = shader_dir_ + "cache" + std::to_string(::tmnt::kXenos2GlslVersion) + "/";  // BuildShader
 #ifndef TMNT_DK_GL
     // The shaders ship inside the NRO (romfs:/shaders/, switch/build.sh), so a build can not meet another build's
     // shaders. Console 0.84 ran with the card's 0.78 folder: the instancing vertex shaders had no index offset
@@ -715,33 +723,28 @@ class Deko3dCommandProcessor : public CommandProcessor {
         uint32_t(upload_bytes_ >> 10), reuploads_, (unsigned long long)dirty_pages_);
   }
 
-  Shader* LoadShader(xenos::ShaderType shader_type, uint32_t guest_address, const uint32_t* host_address,
-                     uint32_t dword_count) override {
-    uint64_t hash = tmnt::UcodeHash(host_address, dword_count);
-    auto it = shaders_.find(hash);
-    if (it != shaders_.end()) return it->second;
-    const SlowScope slow{this, shader_type == xenos::ShaderType::kVertex ? "LoadShader VS" : "LoadShader PS", hash};
-    DkShaderObj* shader = new DkShaderObj(shader_type, hash, host_address, dword_count);
-    string::StringBuffer disasm;
-    shader->AnalyzeUcode(disasm);
-    shaders_.emplace(hash, shader);
+  // The shader's files in one folder. False: the folder does not have it.
+  bool LoadFrom(DkShaderObj& object, const std::string& dir) {
+    DkShaderObj* shader = &object;
+    const uint64_t hash = shader->ucode_data_hash();
+    const xenos::ShaderType shader_type = shader->type();
     char name[512];
-    std::snprintf(name, sizeof(name), "%sshader_%016llX.%s.dksh", shader_dir_.c_str(), (unsigned long long)hash,
+    std::snprintf(name, sizeof(name), "%sshader_%016llX.%s.dksh", dir.c_str(), (unsigned long long)hash,
                   shader_type == xenos::ShaderType::kVertex ? "vert" : "frag");
     shader->loaded = LoadDksh(name, shader->shader);
     if (shader->loaded && shader_type == xenos::ShaderType::kPixel) {
       for (uint32_t v = 0; v < 3; v++) {
-        std::snprintf(name, sizeof(name), "%sshader_%016llX.frag.v%u.dksh", shader_dir_.c_str(), (unsigned long long)hash, v + 1);
+        std::snprintf(name, sizeof(name), "%sshader_%016llX.frag.v%u.dksh", dir.c_str(), (unsigned long long)hash, v + 1);
         shader->variant_loaded[v] = LoadDksh(name, shader->variant[v]);
       }
-      std::snprintf(name, sizeof(name), "%sshader_%016llX.frag.bools", shader_dir_.c_str(), (unsigned long long)hash);
+      std::snprintf(name, sizeof(name), "%sshader_%016llX.frag.bools", dir.c_str(), (unsigned long long)hash);
       if (FILE* fp = std::fopen(name, "r")) {
         unsigned value = 0;
         while (shader->bool_count < 4 && std::fscanf(fp, "%x", &value) == 1) {
           const uint32_t k = shader->bool_count++;
           shader->bool_value[k] = value;
           for (uint32_t j = 0; j < 2; j++) {
-            std::snprintf(name, sizeof(name), "%sshader_%016llX.frag.b%08X.v%u.dksh", shader_dir_.c_str(),
+            std::snprintf(name, sizeof(name), "%sshader_%016llX.frag.b%08X.v%u.dksh", dir.c_str(),
                           (unsigned long long)hash, value, j ? 3u : 1u);
             shader->bool_loaded[k][j] = LoadDksh(name, shader->bool_variant[k][j]);
           }
@@ -749,14 +752,14 @@ class Deko3dCommandProcessor : public CommandProcessor {
         std::fclose(fp);
         Log("PS %016llX: %u bool-constant variant(s) (b128-159)", (unsigned long long)hash, shader->bool_count);
       }
-      std::snprintf(name, sizeof(name), "%sshader_%016llX.frag.tsize", shader_dir_.c_str(), (unsigned long long)hash);
+      std::snprintf(name, sizeof(name), "%sshader_%016llX.frag.tsize", dir.c_str(), (unsigned long long)hash);
       shader->tex_sizes = access(name, F_OK) == 0;
     }
     if (shader->loaded && shader_type == xenos::ShaderType::kVertex) {
-      std::snprintf(name, sizeof(name), "%sshader_%016llX.geom.dksh", shader_dir_.c_str(), (unsigned long long)hash);
+      std::snprintf(name, sizeof(name), "%sshader_%016llX.geom.dksh", dir.c_str(), (unsigned long long)hash);
       shader->geom_loaded = LoadDksh(name, shader->geom);
       if (!shader->geom_loaded) LogOnce("geom", "no rectangle-list geometry shader for VS %016llX (%s)", (unsigned long long)hash, name);
-      std::snprintf(name, sizeof(name), "%sshader_%016llX.vert.inst", shader_dir_.c_str(), (unsigned long long)hash);
+      std::snprintf(name, sizeof(name), "%sshader_%016llX.vert.inst", dir.c_str(), (unsigned long long)hash);
       if (FILE* fp = std::fopen(name, "r")) {
         unsigned constant = 0, component = 0, fetch = 0, streams = 0;
         if (std::fscanf(fp, "%u %u", &constant, &component) == 2 && constant < 256 && component < 4) {
@@ -769,6 +772,98 @@ class Deko3dCommandProcessor : public CommandProcessor {
             component, streams, streams ? "" : " (BAD .vert.inst FILE)");
       }
     }
+    return shader->loaded;
+  }
+
+  // A shader that no folder has is translated (and on the Switch 1 compiled) here, at its first use, and kept on
+  // the card: the next start finds it. The game patches vertex fetches with its vertex declarations, so such a
+  // shader exists only now. ponytail: the command thread waits, one stutter per new shader.
+  bool BuildShader(const DkShaderObj& shader) {
+    const bool vertex = shader.type() == xenos::ShaderType::kVertex;
+    const double start = NowMs();
+    char stem[32];
+    std::snprintf(stem, sizeof(stem), "shader_%016llX", (unsigned long long)shader.ucode_data_hash());
+    const std::string name = std::string(stem) + (vertex ? ".vert" : ".frag");
+    DumpMissing(shader);  // the ucode: from a player's card it gets into the next NRO's shaders
+    const ::tmnt::XenosGlsl out = ::tmnt::TranslateXenos(shader.ucode_disassembly(), vertex, name);
+    if (!out.error.empty()) {
+      Log("cannot translate %s: %s", name.c_str(), out.error.c_str());
+      return false;
+    }
+    mkdir(card_dir_.c_str(), 0777);
+    mkdir(cache_dir_.c_str(), 0777);
+    const std::string base = cache_dir_ + name;
+    // The main file comes last: LoadFrom takes the other files only with it.
+    if (!out.inst.empty() && !WriteWhole(base + ".inst", out.inst.data(), out.inst.size())) return false;
+    if (!out.tsize.empty() && !WriteWhole(base + ".tsize", out.tsize.data(), out.tsize.size())) return false;
+    if (vertex && !CompileTo(cache_dir_ + stem + ".geom", DkStage_Geometry, out.geom)) return false;
+    if (!CompileTo(base, vertex ? DkStage_Vertex : DkStage_Fragment, out.glsl)) return false;
+    Log("built %s in %.0f ms", name.c_str(), NowMs() - start);
+    return true;
+  }
+
+  bool WriteWhole(const std::string& path, const void* data, size_t size) {
+    const std::string part = path + ".part";
+    FILE* fp = std::fopen(part.c_str(), "wb");
+    bool ok = fp && std::fwrite(data, 1, size, fp) == size;
+    if (fp) ok = std::fclose(fp) == 0 && ok;
+    std::remove(path.c_str());  // FAT does not rename onto a file
+    ok = ok && std::rename(part.c_str(), path.c_str()) == 0;
+    if (!ok) Log("cannot write %s", path.c_str());
+    return ok;
+  }
+
+  // GLSL -> <path>.dksh; the OpenGL stand-in (PC, Switch 2) takes the GLSL itself: <path>.glsl.
+  bool CompileTo(const std::string& path, DkStage stage, const std::string& glsl) {
+#ifdef TMNT_DK_GL
+    (void)stage;
+    return WriteWhole(path + ".glsl", glsl.data(), glsl.size());
+#else
+    struct Job {
+      uam::Stage stage;
+      const char* glsl;
+      uam::Result result;
+    } job{stage == DkStage_Vertex ? uam::Stage::Vertex : stage == DkStage_Geometry ? uam::Stage::Geometry : uam::Stage::Fragment,
+          glsl.c_str(), {}};
+    const ThreadFunc run = [](void* arg) {
+      Job& j = *static_cast<Job*>(arg);
+      uam::init(false);  // nothing stays in memory between two shaders; default flags = the NRO's uam
+      j.result = uam::compile(j.stage, j.glsl);
+      uam::shutdown();
+    };
+    // Mesa's front end recurses deeply: a thread of its own with 8 MB of stack, on this core (this thread only
+    // waits for it; another core has a busy thread of a higher priority).
+    s32 priority = 0x3B;
+    svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
+    Thread thread;
+    if (R_FAILED(threadCreate(&thread, run, &job, nullptr, 8 << 20, priority, svcGetCurrentProcessorNumber()))) {
+      Log("no thread for the shader compiler");
+      return false;
+    }
+    const bool started = R_SUCCEEDED(threadStart(&thread));
+    if (started) threadWaitForExit(&thread);
+    threadClose(&thread);
+    if (!job.result.ok) {
+      Log("cannot compile %s: %s", path.c_str(), job.result.log.c_str());
+      return false;
+    }
+    return WriteWhole(path + ".dksh", job.result.dksh.data(), job.result.dksh.size());
+#endif
+  }
+
+  Shader* LoadShader(xenos::ShaderType shader_type, uint32_t guest_address, const uint32_t* host_address,
+                     uint32_t dword_count) override {
+    uint64_t hash = tmnt::UcodeHash(host_address, dword_count);
+    auto it = shaders_.find(hash);
+    if (it != shaders_.end()) return it->second;
+    const SlowScope slow{this, shader_type == xenos::ShaderType::kVertex ? "LoadShader VS" : "LoadShader PS", hash};
+    DkShaderObj* shader = new DkShaderObj(shader_type, hash, host_address, dword_count);
+    string::StringBuffer disasm;
+    shader->AnalyzeUcode(disasm);
+    shaders_.emplace(hash, shader);
+    // The NRO's shader; else the one this console built before; else build it now.
+    if (!(!build_all_ && LoadFrom(*shader, shader_dir_)) && !LoadFrom(*shader, cache_dir_) && BuildShader(*shader))
+      LoadFrom(*shader, cache_dir_);
     if (!shader->loaded) {
       missing_shaders_++;
       Log("no DKSH for %s %016llX (%u dwords at %08X): dumping the ucode to %s",
@@ -4254,6 +4349,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
   // through std::filesystem::absolute, which turns sdmc:/x into /sdmc:/x on newlib (finding 0.41).
   void DumpMissing(const DkShaderObj& shader) {
     const std::string& dir = missing_dir_;  // on the card: the NRO's romfs is read-only
+    mkdir(card_dir_.c_str(), 0777);
     mkdir(dir.c_str(), 0777);
     const char* ext = shader.type() == xenos::ShaderType::kVertex ? "vert" : "frag";
     char name[512];
@@ -4453,6 +4549,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
   std::string debug_dir_;
   std::vector<std::string> trace_lines_;
   std::string shader_dir_;
+  bool build_all_ = false;
+  std::string card_dir_, cache_dir_;  // the shader folder on the card; the shaders built here
   std::string missing_dir_;  // ucode dumps of shaders without a DKSH (always on the card)
   std::vector<uint32_t> page_serial_ = std::vector<uint32_t>(0x20000);  // per 4 KB physical page: the draw serial of its last write
   std::vector<uint8_t> page_seen_ = std::vector<uint8_t>(0x20000);  // in frame_pages_ already
