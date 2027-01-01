@@ -123,7 +123,10 @@ done
 SHADER_DUMPS=${TMNT_SHADER_DUMPS:-$ROOT/shaders_trace}
 if [ -d "$SHADER_DUMPS" ]; then
     rm -rf "$BUILD/glsl"
-    python3 "$SRC/tools/xenos2glsl.py" --all "$SHADER_DUMPS" --out-dir "$BUILD/glsl" --check | tail -1
+    # A shader that is silently missing from the NRO is a draw that the game skips: any FAIL line stops the build.
+    python3 "$SRC/tools/xenos2glsl.py" --all "$SHADER_DUMPS" --out-dir "$BUILD/glsl" --check > "$BUILD/xenos2glsl.log"
+    tail -1 "$BUILD/xenos2glsl.log"
+    if grep '^FAIL' "$BUILD/xenos2glsl.log"; then echo "shader translation failed: $BUILD/xenos2glsl.log"; exit 1; fi
     for f in "$BUILD"/glsl/*.glsl.dksh; do
         [ -f "$f" ] || continue
         cp "$f" "$ROMFS/shaders/$(basename "$f" .glsl.dksh).dksh"
